@@ -85,6 +85,7 @@ def test_list_keeps_legacy_keys_and_adds_new_ones(
     assert entry["tags"] == ["warm"]
     assert entry["source_kind"] == "design"
     assert payload["schema_version"] == 1
+    assert payload["data_dir"] == str(tmp_path / "data" / "voices")
     assert payload["warnings"] == []
 
 
@@ -137,6 +138,44 @@ def test_list_tag_kind_and_language_filters(capsys, tmp_path: Path, model_dir: P
     payload = json.loads(capsys.readouterr().out)
     assert len(payload["builtin"]) == 9
     assert {entry["name"] for entry in payload["voices"]} == {"alice", "bob"}
+
+
+def test_list_human_output_groups_and_aligns(capsys, tmp_path: Path, model_dir: Path):
+    _profile(tmp_path, "male_announcer", tags=["warm"], kind="clone")
+    store = _store(tmp_path)
+    (store.dir_for("male_announcer") / "prompt.safetensors").write_bytes(b"weights")
+
+    assert _run(tmp_path, model_dir, "voice", "list") == 0
+    lines = capsys.readouterr().out.splitlines()
+
+    assert lines[0] == "Voices (10)  ·  9 built-in  ·  1 user"
+    # Built-in speakers share one model header instead of repeating it per row.
+    assert sum("Qwen3-TTS-12Hz-1.7B-CustomVoice" in line for line in lines) == 1
+    assert any("Serena, Vivian" in line and "Dylan" in line for line in lines)
+    # Uniform user attributes collapse into a summary line; no key=value noise.
+    assert "User (1)  ·  clone · Chinese · prompt ready" in lines
+    assert not any("kind=" in line for line in lines)
+    # The boxed table keeps the long name intact and aligned with its column.
+    assert any(line.startswith("┏") for line in lines)
+    assert any(line.split() == ["┃", "name", "┃", "tags", "┃"] for line in lines)
+    assert "│ male_announcer │ warm" in "\n".join(lines)
+    assert any(line.startswith("store  ") and line.endswith("voices") for line in lines)
+
+
+def test_list_human_output_adapts_columns_to_mixed_voices(
+    capsys, tmp_path: Path, model_dir: Path
+):
+    _profile(tmp_path, "alice", tags=["warm"], language="Chinese")
+    _profile(tmp_path, "bob", tags=["warm"], kind="clone", language="English")
+
+    assert _run(tmp_path, model_dir, "voice", "list", "--tag", "warm") == 0
+    lines = capsys.readouterr().out.splitlines()
+
+    assert lines[0] == "Voices (2 matched · tag warm)  ·  2 user"
+    header = next(line for line in lines if line.startswith("┃"))
+    for column in ("name", "kind", "lang", "tags"):
+        assert column in header.split()
+    assert "│ alice" in "\n".join(lines) and "│ bob" in "\n".join(lines)
 
 
 def test_list_names_only_and_json_conflict(capsys, tmp_path: Path, model_dir: Path):

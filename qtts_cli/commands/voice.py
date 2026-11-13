@@ -8,9 +8,10 @@ import math
 import os
 import shutil
 import tempfile
+import textwrap
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import yaml
 
@@ -30,6 +31,7 @@ from ..design_yaml import (
 from ..errors import InputError, ModelError, UsageError
 from ..plan import SAMPLING_DEFAULTS, resolve_dtype_name, resolve_voice
 from ..sidecar import build_recipe, recipe_path, write_recipe
+from ..subtitles import display_width
 from ..textnorm import NORMALIZATION_VERSION
 from ..tts_engine import TtsEngine, clear_model_cache
 from ..utils import (
@@ -663,6 +665,7 @@ def list_voices(cfg, args) -> dict[str, Any]:
         "count": len(builtin) + len(voices),
         "builtin": builtin,
         "voices": voices,
+        "data_dir": str(store.root),
         "warnings": warnings,
     }
 
@@ -2001,6 +2004,243 @@ def _split_tags(value: Optional[str]) -> list[str]:
     return [part.strip() for part in value.split(",") if part.strip()]
 
 
+_LANGUAGE_LABELS = {
+    "auto": "auto",
+    "chinese": "zh",
+    "english": "en",
+    "german": "de",
+    "italian": "it",
+    "portuguese": "pt",
+    "spanish": "es",
+    "japanese": "ja",
+    "korean": "ko",
+    "french": "fr",
+    "russian": "ru",
+    "cantonese": "yue",
+    "beijing dialect": "Beijing",
+    "sichuan dialect": "Sichuan",
+}
+
+
+def _language_label(value: Any) -> str:
+    text = str(value).strip()
+    return _LANGUAGE_LABELS.get(text.casefold(), text)
+
+
+def _cell(text: str, width: int) -> str:
+    """Left-align ``text`` in ``width`` terminal cells (CJK counts as 2)."""
+    return text + " " * max(0, width - display_width(text))
+
+
+def _split_cell(text: str, width: int) -> list[str]:
+    """Wrap a cell on ``, `` tag boundaries, hard-splitting over-long tokens.
+
+    Wrapping keeps the table narrow without dropping any voice name or tag;
+    only a single token wider than the column is split across lines.
+    """
+    if display_width(text) <= width:
+        return [text]
+    lines: list[str] = []
+    current = ""
+    for part in text.split(", "):
+        candidate = f"{current}, {part}" if current else part
+        if display_width(candidate) <= width:
+            current = candidate
+            continue
+        if current:
+            lines.append(current)
+            current = ""
+        while display_width(part) > width:
+            chunk = ""
+            for ch in part:
+                if display_width(chunk + ch) > width:
+                    break
+                chunk += ch
+            lines.append(chunk)
+            part = part[len(chunk) :]
+        current = part
+    if current:
+        lines.append(current)
+    return lines or [""]
+
+
+def _render_table(
+    headers: Sequence[str],
+    rows: Sequence[Sequence[str]],
+    *,
+    caps: Optional[dict[int, int]] = None,
+) -> list[str]:
+    """Render a boxed, display-width-aware table.
+
+    Column widths follow the data so long names such as ``male_announcer``
+    line up with their header; only columns listed in ``caps`` may wrap.
+    """
+    caps = caps or {}
+    widths: list[int] = []
+    for index, header in enumerate(headers):
+        width = display_width(header)
+        for row in rows:
+            width = max(width, display_width(row[index]))
+        cap = caps.get(index)
+        widths.append(min(width, cap) if cap is not None else width)
+
+    def rule(left: str, joint: str, right: str, fill: str = "─") -> str:
+        return left + joint.join(fill * (width + 2) for width in widths) + right
+
+    def render(cells: Sequence[str]) -> str:
+        return "│ " + " │ ".join(_cell(c, w) for c, w in zip(cells, widths)) + " │"
+
+    # Heavy top/header rules echo `btts voice list` (rich's box.HEAVY_HEAD).
+    lines = [
+        rule("┏", "┳", "┓", "━"),
+        "┃ " + " ┃ ".join(_cell(h, w) for h, w in zip(headers, widths)) + " ┃",
+        rule("┡", "╇", "┩", "━"),
+    ]
+    for row in rows:
+        wrapped = [_split_cell(value, width) for value, width in zip(row, widths)]
+        for line_index in range(max(len(cell) for cell in wrapped)):
+            cells = [
+                cell[line_index] if line_index < len(cell) else "" for cell in wrapped
+            ]
+            lines.append(render(cells))
+    lines.append(rule("└", "┴", "┘"))
+    return lines
+
+
+def _filter_detail(payload: dict[str, Any]) -> str:
+    parts: list[str] = []
+    query = payload.get("query")
+    if query:
+        parts.append(f"query {query!r}")
+    filters = payload.get("filters") or {}
+    for tag in filters.get("tags") or []:
+        parts.append(f"tag {tag}")
+    for kind in filters.get("kinds") or []:
+        parts.append(f"kind {kind}")
+    language = filters.get("language")
+    if language:
+        parts.append(f"language {_language_label(language)}")
+    return ", ".join(parts)
+
+
+_VOICE_LABEL_WIDTH = 10
+
+
+def _builtin_section(entries: Sequence[dict[str, Any]]) -> list[str]:
+    lines = [f"Built-in ({len(entries)})"]
+    groups: dict[tuple[str, bool], list[dict[str, Any]]] = {}
+    order: list[tuple[str, bool]] = []
+    for entry in entries:
+        key = (str(entry.get("model") or "-"), bool(entry.get("supports_instruct")))
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(entry)
+    for index, key in enumerate(order):
+        model, supports_instruct = key
+        group = groups[key]
+        languages: list[str] = []
+        for entry in group:
+            for language in entry.get("languages") or []:
+                label = _language_label(language)
+                if label not in languages:
+                    languages.append(label)
+        if index:
+            lines.append("")
+        lines.append(f"  {'model':<{_VOICE_LABEL_WIDTH}} {model}")
+        lines.append(
+            f"  {'instruct':<{_VOICE_LABEL_WIDTH}} "
+            f"{'yes' if supports_instruct else 'no'}"
+        )
+        lines.append(
+            f"  {'languages':<{_VOICE_LABEL_WIDTH}} {' '.join(languages) or '-'}"
+        )
+        names = ", ".join(str(entry["name"]) for entry in group)
+        for chunk_index, chunk in enumerate(textwrap.wrap(names, width=68) or [""]):
+            label = "voices" if chunk_index == 0 else ""
+            lines.append(f"  {label:<{_VOICE_LABEL_WIDTH}} {chunk}")
+    return lines
+
+
+def _user_section(entries: Sequence[dict[str, Any]]) -> list[str]:
+    kinds = sorted({str(entry.get("kind") or "-") for entry in entries})
+    languages = sorted(
+        {str(entry["language"]) for entry in entries if entry.get("language")}
+    )
+    missing_language = any(not entry.get("language") for entry in entries)
+    prompts = {bool(entry.get("has_prompt")) for entry in entries}
+
+    summary: list[str] = []
+    if len(kinds) == 1:
+        summary.append(kinds[0])
+    if len(languages) == 1 and not missing_language:
+        summary.append(languages[0])
+    if prompts == {True}:
+        summary.append("prompt ready")
+    elif prompts == {False}:
+        summary.append("no prompt")
+
+    head = f"User ({len(entries)})"
+    if summary:
+        head += "  ·  " + " · ".join(summary)
+
+    headers = ["name"]
+    getters: list[Any] = [lambda entry: str(entry["name"])]
+    if len(kinds) > 1:
+        headers.append("kind")
+        getters.append(lambda entry: str(entry.get("kind") or "-"))
+    if len(languages) > 1 or missing_language:
+        headers.append("lang")
+        getters.append(lambda entry: _language_label(entry.get("language") or "-"))
+    if len(prompts) > 1:
+        headers.append("prompt")
+        getters.append(lambda entry: "yes" if entry.get("has_prompt") else "no")
+    tags_index: Optional[int] = None
+    if any(entry.get("tags") for entry in entries):
+        tags_index = len(headers)
+        headers.append("tags")
+        getters.append(lambda entry: ", ".join(entry.get("tags") or []))
+    rows = [[getter(entry) for getter in getters] for entry in entries]
+    caps = {tags_index: 44} if tags_index is not None else None
+    return [head, "", *_render_table(headers, rows, caps=caps)]
+
+
+def _voice_list_lines(payload: dict[str, Any]) -> list[str]:
+    builtin = payload.get("builtin") or []
+    voices = payload.get("voices") or []
+    total = len(builtin) + len(voices)
+    if not total:
+        lines = ["no matching voices."]
+        for warning in payload.get("warnings") or []:
+            lines.append(f"  warning: {warning}")
+        return lines
+
+    title = f"Voices ({total})"
+    if payload.get("filtered"):
+        detail = _filter_detail(payload)
+        if detail:
+            title = f"Voices ({total} matched · {detail})"
+    counts: list[str] = []
+    if builtin:
+        counts.append(f"{len(builtin)} built-in")
+    if voices:
+        counts.append(f"{len(voices)} user")
+    lines = [f"{title}  ·  {'  ·  '.join(counts)}" if counts else title]
+
+    if builtin:
+        lines.append("")
+        lines.extend(_builtin_section(builtin))
+    if voices:
+        lines.append("")
+        lines.extend(_user_section(voices))
+    data_dir = payload.get("data_dir")
+    if data_dir:
+        lines.extend(["", f"store  {data_dir}"])
+    for warning in payload.get("warnings") or []:
+        lines.append(f"  warning: {warning}")
+    return lines
+
+
 def format_result(payload: dict[str, Any]) -> str:
     if payload.get("names_only"):
         names = payload.get("names") or []
@@ -2091,37 +2331,7 @@ def format_result(payload: dict[str, Any]) -> str:
             lines.append(f"  warning: {warning}")
         return "\n".join(lines)
     if "builtin" in payload and "voices" in payload:
-        lines: list[str] = []
-        if payload.get("filtered"):
-            for entry in payload["builtin"]:
-                lines.append(
-                    f"  {entry['name']:10s} builtin  {','.join(entry['languages'][:4])}"
-                )
-            for entry in payload["voices"]:
-                lines.append(
-                    f"  {entry['name']:10s} kind={entry['kind']} lang={entry['language']} "
-                    f"tags={','.join(entry.get('tags') or []) or '-'}"
-                )
-            if not lines:
-                lines.append("no matching voices.")
-        else:
-            lines.append("built-in voices:")
-            for entry in payload["builtin"]:
-                lines.append(
-                    f"  {entry['name']:10s} {entry['model']}  "
-                    f"{','.join(entry['languages'][:4])}"
-                )
-            lines.append("user voices:")
-            if not payload["voices"]:
-                lines.append("  (none)")
-            for entry in payload["voices"]:
-                lines.append(
-                    f"  {entry['name']:10s} kind={entry['kind']} lang={entry['language']} "
-                    f"prompt={'yes' if entry['has_prompt'] else 'no'}"
-                )
-        for warning in payload.get("warnings") or []:
-            lines.append(f"  warning: {warning}")
-        return "\n".join(lines)
+        return "\n".join(_voice_list_lines(payload))
     if payload.get("voice") and isinstance(payload.get("voice"), dict) and payload["voice"].get("name"):
         meta = payload["voice"]
         lines = [
