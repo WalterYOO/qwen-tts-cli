@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import html
 import io
+import os
 import shlex
 from pathlib import Path
 from typing import Any, Optional
@@ -303,6 +304,9 @@ def _write_html(path: Path, report: dict[str, Any], run_dir: Path) -> None:
     for candidate in report.get("candidates") or []:
         audio = candidate.get("audio") or {}
         rel = audio.get("path") or ""
+        # The report lives in <run>/report/, so audio paths recorded relative to
+        # the run root must be rebased or the page cannot play anything.
+        src = os.path.relpath(run_dir / rel, path.parent) if rel else ""
         rows.append(
             "<tr data-recommended=\"{rec}\" data-take=\"{take}\">"
             "<td class=\"rank\">{rank}</td><td>{take}</td>"
@@ -314,7 +318,7 @@ def _write_html(path: Path, report: dict[str, Any], run_dir: Path) -> None:
                 status=html.escape(str(candidate.get("status"))),
                 completion=html.escape(str((candidate.get("completion") or {}).get("status"))),
                 failures=candidate.get("failure_count"),
-                src=html.escape(str(Path(rel).as_posix())),
+                src=html.escape(Path(src).as_posix()),
             )
         )
     freeze = shlex.quote(str(run_dir))

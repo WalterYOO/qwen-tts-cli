@@ -822,6 +822,10 @@ def test_report_writes_csv_markdown_and_html(tmp_path):
     assert "x<script>" not in page
     assert "blind" in page
     assert "qtts design freeze" in page
+    assert 'src="candidates/' not in page
+    for src in ("../candidates/good.wav", "../candidates/silent.wav"):
+        assert src in page
+        assert (report_dir / src).is_file()
 
     markdown = (report_dir / "report.md").read_text()
     assert "best take: `s2-c0-default`" in markdown
