@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from ..capabilities import parse_voice_ref
+from ..codecs import FORMATS
 from ..errors import InputError
 
 VOICE_ALIASES = {
@@ -25,7 +27,8 @@ VOICE_ALIASES = {
 _ALLOWED_FIELDS = frozenset(
     {"model", "input", "voice", "response_format", "speed", "instructions", "stream_format"}
 )
-_FORMATS = frozenset({"wav", "flac"})
+_FORMATS = frozenset(FORMATS)
+_STREAM_MODES = frozenset({"audio", "sse"})
 
 
 class OpenAIRequestError(Exception):
@@ -44,6 +47,14 @@ class OpenAIRequestError(Exception):
         self.status = status
         self.code = code
         self.details = details
+
+
+@dataclass(frozen=True)
+class SpeechMapping:
+    """Validated job request plus the requested wire mode (not a job field)."""
+
+    request: dict[str, Any]
+    stream: Optional[str]
 
 
 def resolve_voice(raw: str) -> str:
@@ -72,7 +83,7 @@ def _string(
     return value
 
 
-def map_speech_request(body: dict[str, Any]) -> dict[str, Any]:
+def map_speech_request(body: dict[str, Any]) -> SpeechMapping:
     unknown = set(body) - _ALLOWED_FIELDS
     if unknown:
         raise OpenAIRequestError(
@@ -96,7 +107,7 @@ def map_speech_request(body: dict[str, Any]) -> dict[str, Any]:
     response_format = body.get("response_format", "wav")
     if not isinstance(response_format, str) or response_format not in _FORMATS:
         raise OpenAIRequestError(
-            "response_format must be wav or flac",
+            "response_format must be one of " + ", ".join(sorted(_FORMATS)),
             code="invalid_request",
             details={"supported": sorted(_FORMATS)},
         )
@@ -123,19 +134,25 @@ def map_speech_request(body: dict[str, Any]) -> dict[str, Any]:
                 code="invalid_request",
             )
     stream_format = body.get("stream_format")
-    if stream_format is not None and stream_format != "audio":
-        raise OpenAIRequestError(
-            "stream_format must be 'audio'", code="invalid_request"
-        )
-    return {
-        "text": text,
-        "voice": voice,
-        "language": "auto",
-        "instruct": instructions,
-        "format": response_format,
-        "subtitle": [],
-        "max_new_tokens": None,
-        "pause_ms": None,
-        "seed": None,
-        "metadata": None,
-    }
+    if stream_format is not None:
+        if not isinstance(stream_format, str) or stream_format not in _STREAM_MODES:
+            raise OpenAIRequestError(
+                "stream_format must be 'audio' or 'sse'",
+                code="invalid_request",
+                details={"supported": sorted(_STREAM_MODES)},
+            )
+    return SpeechMapping(
+        request={
+            "text": text,
+            "voice": voice,
+            "language": "auto",
+            "instruct": instructions,
+            "format": response_format,
+            "subtitle": [],
+            "max_new_tokens": None,
+            "pause_ms": None,
+            "seed": None,
+            "metadata": None,
+        },
+        stream=stream_format,
+    )

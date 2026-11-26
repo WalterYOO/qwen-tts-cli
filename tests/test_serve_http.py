@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import socket
 import threading
 from pathlib import Path
@@ -111,7 +112,8 @@ def test_native_request_validation(monkeypatch, tmp_path: Path):
         assert post(language="x" * 65).status == 400
         assert post(instruct="x" * 20001).status == 400
         assert post(instruct=5).status == 400
-        assert post(format="mp3").status == 400
+        assert post(format="m4a").status == 400
+        assert post(format="mp3").status == 202
         assert post(subtitle="srt").status == 400
         assert post(subtitle=["srt", "bad"]).status == 400
         assert post(subtitle=["srt", "vtt", "ass", "json"]).status == 202
@@ -152,7 +154,14 @@ def test_native_non_string_format_and_invalid_voice_create_no_jobs(
             response = post(format=fmt)
             assert response.status == 400
             assert response.json["error"] == "invalid_request"
-            assert response.json["details"]["supported"] == ["flac", "wav"]
+            assert response.json["details"]["supported"] == [
+                "aac",
+                "flac",
+                "mp3",
+                "opus",
+                "pcm",
+                "wav",
+            ]
 
         for voice in ("builtin:", "nonsense", "foo:bar", "voice:", "voice:../x",
                       "voice:a/b", "voice:a\\b", "voice:."):
@@ -515,15 +524,44 @@ def test_openai_speech_models_and_message_mapping(monkeypatch, tmp_path: Path):
             {"input": "hi", "voice": "alloy", "speed": 1.0},
         ).status == 200
 
-        before = len(runner.requests)
-        for fmt in ("mp3", "opus", "aac", "pcm", [], {}):
+        content_types = {
+            "mp3": "audio/mpeg",
+            "opus": "audio/opus",
+            "aac": "audio/aac",
+            "pcm": "audio/pcm",
+        }
+        ffmpeg_available = shutil.which("ffmpeg") is not None
+        for fmt, content_type in content_types.items():
+            if fmt != "pcm" and not ffmpeg_available:
+                # The 503-before-headers path is covered by test_serve_stream.
+                continue
+            response = client.request(
+                "POST",
+                "/v1/audio/speech",
+                {"input": "hi", "voice": "alloy", "response_format": fmt},
+            )
+            assert response.status == 200, fmt
+            assert response.headers["content-type"] == content_type
+            assert response.headers["content-disposition"] == (
+                f'attachment; filename="speech.{fmt}"'
+            )
+            assert runner.requests[-1]["format"] == fmt
+        for fmt in ([], {}):
             response = client.request(
                 "POST",
                 "/v1/audio/speech",
                 {"input": "hi", "voice": "alloy", "response_format": fmt},
             )
             assert response.status == 400
-            assert response.json["error"]["details"]["supported"] == ["flac", "wav"]
+            assert response.json["error"]["details"]["supported"] == [
+                "aac",
+                "flac",
+                "mp3",
+                "opus",
+                "pcm",
+                "wav",
+            ]
+        before = len(runner.requests)
         for voice in ("builtin:", "voice:", "voice:../x", "voice:a/b"):
             response = client.request(
                 "POST",
@@ -553,10 +591,18 @@ def test_openai_speech_models_and_message_mapping(monkeypatch, tmp_path: Path):
             "/v1/audio/speech",
             {"input": "hi", "voice": "alloy", "speed": True},
         ).status == 400
-        assert client.request(
+        streamed = client.request(
             "POST",
             "/v1/audio/speech",
             {"input": "hi", "voice": "alloy", "stream_format": "sse"},
+        )
+        assert streamed.status == 200
+        assert streamed.headers["content-type"].startswith("text/event-stream")
+        assert b"speech.audio.done" in streamed.body
+        assert client.request(
+            "POST",
+            "/v1/audio/speech",
+            {"input": "hi", "voice": "alloy", "stream_format": "json"},
         ).status == 400
         assert client.request(
             "POST",

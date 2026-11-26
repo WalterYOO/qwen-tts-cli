@@ -5,6 +5,21 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.4.3] - 2026-11-26
+
+### Added
+
+- **六种音频格式**：`audio_io` 新增 `mp3`/`opus`/`aac`/`pcm`，与 `wav`/`flac` 一起用于 `say --format`、`voice preview --format`、`project init --format`、takes 产物与 `takes promote`（仍为 copy-only，目标格式必须与作业一致）；`--stdin --jsonl`、脚本 `defaults.format` 与 `batch` manifest 的 `format`/`out` 后缀也同步接受六种。新增 `qtts_cli/codecs.py` 统一封装 ffmpeg：`mp3`=`libmp3lame`、`opus`=`libopus`（Ogg）、`aac`=`aac`（ADTS）；`pcm` 为 signed 16-bit little-endian mono @ 24 kHz，纯 numpy 无需 ffmpeg。整文件 `wav`/`flac` 仍由 soundfile 写出；流式 `flac` 与其他流式有损格式一样走 ffmpeg。ffmpeg 仍是可选外部依赖，缺失时仅在实际用到它的格式时报 `ModelError`（退出 3 / OpenAI 503），普通 `wav`/`flac`/`pcm` 输出不受影响。
+- **OpenAI `response_format` 扩展**：`/v1/audio/speech` 接受 `wav`/`flac`/`mp3`/`opus`/`aac`/`pcm`；原生 `/v1/jobs` 的 `format` 同步扩展。
+- **真·分段流式**：`say.run(sink=...)` 在每段合成完成后回调；`qtts serve` 的 OpenAI 端点新增 `stream_format: "audio"`（`Transfer-Encoding: chunked` 原始音频）与 `stream_format: "sse"`（`speech.audio.delta`/`speech.audio.done`/`speech.audio.error` + `data: [DONE]`）。首块在首段合成后立即发送；mp3/opus/aac/flac 使用每请求一个常驻 ffmpeg 进程，opus 保持单个连续 Ogg 流。`stream_format` 缺省时仍是原来的全量 `Content-Length` 响应。
+- **原生流式下载**：`GET /v1/jobs/{id}/audio?stream=1` 以 chunked 方式分块返回已完成音频。
+- 流式/有损作业照常发布 `audio.<fmt>` 产物并参与 `--keep-jobs` 留存；流式请求使用 `pin` 防止下载期间被清理。客户端断开或取消会停止后续分段并回收 ffmpeg。
+
+### Changed
+
+- `/v1/audio/speech` 的 `pcm` 统一重采样到 24 kHz；SSE 的 `speech.audio.done` 目前返回零值 `usage`（无 token 计数）。
+- `takes promote` 的 `--format`/后缀校验改为六种格式，但仍不转码。
+
 ## [0.4.2] - 2026-11-13
 
 ### Added

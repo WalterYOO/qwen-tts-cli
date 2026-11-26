@@ -721,3 +721,47 @@ def test_stdout_recipe_name_covers_full_request(capsys, tmp_path: Path, model_di
     ryan = recipe_line("builtin:Ryan")
     assert vivian != ryan
     assert recipe_line("builtin:Vivian") == vivian
+
+
+@pytest.mark.parametrize("suffix", [".mp3", ".opus", ".aac", ".pcm"])
+def test_say_script_out_suffix_selects_output_format(
+    capsys, tmp_path: Path, model_dir: Path, suffix: str
+) -> None:
+    script = _write_script(tmp_path, _two_role_yaml())
+    out = tmp_path / f"out{suffix}"
+    assert _run(
+        tmp_path,
+        model_dir,
+        "say",
+        "--script",
+        str(script),
+        "--out",
+        str(out),
+        "--dry-run",
+        "--json",
+    ) == 0
+    plan = json.loads(capsys.readouterr().out)["plan"]
+    assert plan["output"]["format"] == suffix.lstrip(".")
+
+
+def test_script_defaults_accept_lossy_format(
+    capsys, tmp_path: Path, model_dir: Path
+) -> None:
+    script = _write_script(
+        tmp_path,
+        """
+schema_version: 1
+defaults:
+  language: Chinese
+  format: mp3
+segments:
+  - text: "你好。"
+    voice: "builtin:Vivian"
+""",
+    )
+    plan_path = tmp_path / "plan.json"
+    assert _run(
+        tmp_path, model_dir, "script", "compile", str(script), "-o", str(plan_path)
+    ) == 0
+    compiled = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert compiled["output"]["format"] == "mp3"

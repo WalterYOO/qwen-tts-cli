@@ -42,7 +42,7 @@ mode = sys.argv[2]
 timeout = float(sys.argv[3])
 
 class Runner:
-    def submit(self, request, workdir, cancel_check):
+    def submit(self, request, workdir, cancel_check, *, stream=None):
         if mode == "stubborn":
             time.sleep(60)
         while True:

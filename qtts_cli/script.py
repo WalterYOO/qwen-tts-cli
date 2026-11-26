@@ -19,6 +19,7 @@ try:  # PyYAML is a declared dependency; a broken env must not traceback (exit 3
 except ImportError:  # pragma: no cover - exercised by the dependency test
     yaml = None  # type: ignore[assignment]
 
+from .audio_io import SUPPORTED_FORMATS
 from .budget import DEFAULT_MAX_NEW_TOKENS, codec_rate, estimate_duration_s, estimate_tokens
 from .cache import cache_key
 from .capabilities import CapabilityError, parse_voice_ref, validate_capabilities
@@ -248,8 +249,10 @@ def _validate_defaults(
         raise UsageError("script.defaults.instruct must be a string or null")
 
     format_default = defaults.get("format", "wav")
-    if format_default not in ("wav", "flac"):
-        raise UsageError("script.defaults.format must be wav or flac")
+    if format_default not in SUPPORTED_FORMATS:
+        raise UsageError(
+            "script.defaults.format must be one of " + ", ".join(SUPPORTED_FORMATS)
+        )
     script_voice = defaults.get("voice", voice_default)
     if script_voice is not None and not isinstance(script_voice, str):
         raise UsageError("script.defaults.voice must be a string")

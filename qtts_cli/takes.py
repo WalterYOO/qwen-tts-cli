@@ -21,6 +21,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
+from .audio_io import SUPPORTED_FORMATS
 from .errors import InputError, UsageError
 from .plan import GenerationPlan
 from .utils import atomic_write_json, read_json, sha256_json, sha256_text
@@ -32,7 +33,9 @@ LUFS_TARGET = -16.0
 JOB_SCHEMA_VERSION = 1
 SPEAKER_SIM_VERSION = "speaker-sim.v1"
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
-_TAKE_FILE_RE = re.compile(r"^take-(\d{2})\.(wav|flac)$")
+_TAKE_FILE_RE = re.compile(
+    r"^take-(\d{2})\.(" + "|".join(SUPPORTED_FORMATS) + r")$"
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -641,7 +644,7 @@ def validate_job(job: Any, *, expected_id: Optional[str] = None) -> None:
         raise CorruptJob(f"job_id mismatch: {job_id!r} != {expected_id!r}")
     if job.get("state") not in ("complete", "scoring_failed"):
         raise CorruptJob(f"invalid job state: {job.get('state')!r}")
-    if job.get("format") not in ("wav", "flac"):
+    if job.get("format") not in SUPPORTED_FORMATS:
         raise CorruptJob(f"invalid job format: {job.get('format')!r}")
     sample_rate = job.get("sample_rate")
     if not _is_int(sample_rate) or sample_rate <= 0:

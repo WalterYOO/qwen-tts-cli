@@ -18,6 +18,7 @@ from qtts_cli.serve.jobs import (
     JobStore,
     QueueFull,
     StoreClosed,
+    StreamChannel,
     cleanup_orphan_jobs,
     cleanup_staging,
 )
@@ -868,3 +869,45 @@ def test_redact_text_replaces_paths_and_secrets():
     assert "C:\\Users" not in text
     assert "\\\\server" not in text
     assert "token123" not in text
+
+
+def test_stream_channel_replays_terminal_after_queue_drains():
+    channel = StreamChannel()
+    channel.start(24000)
+    channel.emit(b"one")
+    channel.done(1.5)
+
+    assert channel.get(1).kind == "start"
+    data = channel.get(1)
+    assert data.kind == "data" and data.data == b"one"
+    first = channel.get(1)
+    assert first.kind == "done" and first.duration_s == 1.5
+    # A consumer that arrives after the terminal event still sees it.
+    assert channel.get(1).kind == "done"
+
+
+def test_stream_channel_abandon_releases_blocked_producer():
+    channel = StreamChannel(maxsize=1)
+    assert channel.emit(b"one")
+    producer = threading.Thread(target=lambda: channel.emit(b"two"))
+    producer.start()
+    time.sleep(0.1)
+    assert producer.is_alive(), "bounded queue should apply backpressure"
+    channel.abandon()
+    producer.join(3)
+    assert not producer.is_alive()
+    # Every emit after abandon fails immediately, so a slow client cannot
+    # keep the worker blocked on the encoder callback.
+    assert channel.emit(b"three") is False
+
+
+def test_stream_channel_cancel_event_wakes_producer():
+    channel = StreamChannel(maxsize=1)
+    cancel = threading.Event()
+    channel.bind(cancel)
+    assert channel.emit(b"one")
+    cancel.set()
+    assert channel.emit(b"two") is False
+    channel.cancelled()
+    assert channel.get(1).kind == "data"  # already queued data is still valid
+    assert channel.get(1).kind == "cancelled"

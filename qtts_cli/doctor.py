@@ -173,7 +173,9 @@ def gather(cfg) -> dict[str, Any]:
     if not cfg.model_dir or not Path(cfg.model_dir).is_dir():
         report["advice"].append("no model directory; pass --model-dir or set QTTS_MODEL_DIR")
     if report["tools"].get("ffmpeg") is None:
-        report["advice"].append("ffmpeg not found (optional in P0; required for P1+ conversions)")
+        report["advice"].append(
+            "ffmpeg not found (required for mp3/opus/aac output and post/dub conversions)"
+        )
     if report["tools"].get("sox") is None:
         report["advice"].append("SoX not found (harmless for wav/flac output)")
     if incomplete:

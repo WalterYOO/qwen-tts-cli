@@ -831,8 +831,10 @@ def preview(cfg, args) -> dict[str, Any]:
     no_save = bool(getattr(args, "no_save", False))
     if no_save and not args.out:
         raise UsageError("--no-save requires --out")
-    if getattr(args, "format", None) == "flac" and not args.out:
-        raise UsageError("--format flac requires --out ending in .flac")
+    if getattr(args, "format", None) not in (None, "wav") and not args.out:
+        raise UsageError(
+            f"--format {args.format} requires --out ending in .{args.format}"
+        )
     if no_save and args.out:
         profile = store.resolve_dir(name)
         if profile is not None:

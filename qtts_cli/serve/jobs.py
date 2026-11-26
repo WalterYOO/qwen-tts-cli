@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import shutil
 import sys
 import threading
@@ -52,6 +53,108 @@ def api_status(status: str) -> str:
     return "queued" if status == "waiting_lock" else status
 
 
+@dataclass(frozen=True)
+class StreamEvent:
+    kind: str
+    data: bytes = b""
+    sample_rate: Optional[int] = None
+    duration_s: Optional[float] = None
+    message: Optional[str] = None
+    code: Optional[int] = None
+
+
+class StreamChannel:
+    """Bounded producer/consumer channel for one streamed job.
+
+    Data events use a bounded queue for backpressure.  Terminal events use a
+    separate slot so ``done``/``error``/``cancelled`` never block a worker (they
+    are also called while the store lock is held).  Once abandoned (client
+    disconnected) the producer keeps draining its encoder but drops bytes.
+    """
+
+    def __init__(
+        self,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        maxsize: int = 32,
+    ) -> None:
+        self._queue: queue.Queue[StreamEvent] = queue.Queue(maxsize=maxsize)
+        self._cancel_event = cancel_event or threading.Event()
+        self._lock = threading.Lock()
+        self._terminal: Optional[StreamEvent] = None
+        self._terminal_event = threading.Event()
+        self._abandoned = False
+
+    def bind(self, cancel_event: threading.Event) -> None:
+        self._cancel_event = cancel_event
+
+    @property
+    def abandoned(self) -> bool:
+        with self._lock:
+            return self._abandoned
+
+    def start(self, sample_rate: int) -> None:
+        self._put(StreamEvent("start", sample_rate=int(sample_rate)))
+
+    def emit(self, data: bytes) -> bool:
+        return self._put(StreamEvent("data", data=bytes(data)))
+
+    def done(self, duration_s: Optional[float] = None) -> None:
+        self._finish(StreamEvent("done", duration_s=duration_s))
+
+    def error(self, message: str, code: Optional[int] = None) -> None:
+        self._finish(StreamEvent("error", message=str(message), code=code))
+
+    def cancelled(self) -> None:
+        self._finish(StreamEvent("cancelled"))
+
+    def get(self, timeout: float) -> Optional[StreamEvent]:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            remaining = deadline - time.monotonic()
+            try:
+                return self._queue.get(timeout=min(0.1, max(0.0, remaining)))
+            except queue.Empty:
+                with self._lock:
+                    abandoned = self._abandoned
+                if abandoned:
+                    return None
+                if self._terminal_event.is_set() and self._queue.empty():
+                    return self._terminal
+                if time.monotonic() >= deadline:
+                    return None
+
+    def abandon(self) -> None:
+        with self._lock:
+            self._abandoned = True
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+
+    # -- internals ---------------------------------------------------------- #
+    def _put(self, event: StreamEvent) -> bool:
+        while True:
+            with self._lock:
+                if self._abandoned or self._terminal is not None:
+                    return False
+            if self._cancel_event.is_set():
+                return False
+            try:
+                self._queue.put(event, timeout=0.25)
+                return True
+            except queue.Full:
+                continue
+
+    def _finish(self, event: StreamEvent) -> None:
+        with self._lock:
+            if self._abandoned or self._terminal is not None:
+                return
+            self._terminal = event
+        self._terminal_event.set()
+
+
 @dataclass
 class Job:
     id: str
@@ -70,6 +173,7 @@ class Job:
     abandoned: bool = False
     pins: int = 0
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    stream: Optional[StreamChannel] = None
 
     def public(self, *, status: Optional[str] = None, finished_at: Any = None) -> dict[str, Any]:
         current = status or self.status
@@ -159,7 +263,13 @@ class JobStore:
             self._cond.notify_all()
 
     # -- submission --------------------------------------------------------- #
-    def submit(self, request: dict[str, Any], *, pin: bool = False) -> Job:
+    def submit(
+        self,
+        request: dict[str, Any],
+        *,
+        pin: bool = False,
+        stream: bool = False,
+    ) -> Job:
         with self._cond:
             if self._stopping:
                 raise StoreClosed()
@@ -178,6 +288,8 @@ class JobStore:
                 staging=staging,
                 pins=1 if pin else 0,
             )
+            if stream:
+                job.stream = StreamChannel(cancel_event=job.cancel_event)
             self._jobs[job_id] = job
             self._pending.append(job_id)
             self._renumber_locked()
@@ -295,9 +407,13 @@ class JobStore:
                     job.staging,
                     run_log="cancelled before execution",
                 )
+                if job.stream is not None:
+                    job.stream.cancelled()
                 return "cancelled", job
             if job.status == "running":
                 job.status = "cancel_requested"
+                if job.stream is not None:
+                    job.stream.cancelled()
             self._cond.notify_all()
             return "cancel_requested", job
 
@@ -484,12 +600,19 @@ class JobStore:
 
     def _execute(self, job: Job, runner) -> None:
         cancel_check = job.cancel_event.is_set
+        stream = job.stream
         try:
-            payload = runner.submit(dict(job.request), job.staging, cancel_check)
+            payload = runner.submit(
+                dict(job.request), job.staging, cancel_check, stream=stream
+            )
             if not isinstance(payload, dict) or payload.get("ok") is False:
                 raise RuntimeError("runner returned an unsuccessful payload")
             self._finish_done(job, payload)
+            if stream is not None:
+                stream.done(payload.get("duration_s"))
         except CancelledError:
+            if stream is not None:
+                stream.cancelled()
             self._prepare_cancel_locked(job)
             self.publish(
                 job.id,
@@ -498,6 +621,8 @@ class JobStore:
                 run_log="cancelled",
             )
         except QttsError as exc:
+            if stream is not None:
+                stream.error(exc.message, getattr(exc, "code", None))
             error = public_error(
                 exc, secrets=self.secrets, host_dirs=self.host_dirs
             )
@@ -512,6 +637,8 @@ class JobStore:
                 run_log=text,
             )
         except Exception as exc:  # noqa: BLE001 - never leak to the caller
+            if stream is not None:
+                stream.error("internal server error", 6)
             text = redacted_traceback(exc, secrets=self.secrets)
             print(
                 f"qtts serve: job {job.id} failed: {text}",
@@ -598,12 +725,18 @@ class JobStore:
                         job.staging,
                         run_log="cancelled during shutdown",
                     )
+                    if job.stream is not None:
+                        job.stream.cancelled()
             for job in self._jobs.values():
                 if job.status == "running":
                     job.cancel_event.set()
                     job.status = "cancel_requested"
+                    if job.stream is not None:
+                        job.stream.cancelled()
                 elif job.status == "waiting_lock":
                     job.cancel_event.set()
+                    if job.stream is not None:
+                        job.stream.cancelled()
             self._renumber_locked()
             self._cond.notify_all()
 

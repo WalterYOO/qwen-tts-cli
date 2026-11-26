@@ -17,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
 
+from .audio_io import SUPPORTED_FORMATS, format_from_path
 from .catalog import scan
 from .errors import CapabilityError, InputError, ModelError, QttsError, UsageError
 from .lexicon import Lexicon
@@ -172,8 +173,12 @@ def read_manifest(path: str | Path) -> tuple[list[dict[str, Any]], str]:
         if out_field is not None and not isinstance(out_field, str):
             raise _line_error(line_number, "invalid_request", "out must be a string")
         requested_format = request.get("format")
-        if requested_format is not None and requested_format not in ("wav", "flac"):
-            raise _line_error(line_number, "invalid_request", "format must be wav or flac")
+        if requested_format is not None and requested_format not in SUPPORTED_FORMATS:
+            raise _line_error(
+                line_number,
+                "invalid_request",
+                "format must be one of " + ", ".join(SUPPORTED_FORMATS),
+            )
         requests.append(
             {
                 "id": record_id,
@@ -260,14 +265,16 @@ def prepare_jobs(
             output_format = request["format"] or "wav"
             out_path = out_root / f"{request['stem']}.{output_format}"
         if out_path.suffix:
-            suffix_format = out_path.suffix.lower().lstrip(".")
-            if suffix_format not in ("wav", "flac"):
+            try:
+                suffix_format = format_from_path(out_path)
+            except UsageError:
                 raise _line_error(
                     request["line"],
                     "unknown_suffix",
-                    f"unknown output suffix for {out_path}; use .wav or .flac",
+                    f"unknown output suffix for {out_path}; use "
+                    + "/".join(f".{fmt}" for fmt in SUPPORTED_FORMATS),
                     id=request["id"],
-                )
+                ) from None
             if request["format"] and request["format"] != suffix_format:
                 raise _line_error(
                     request["line"],

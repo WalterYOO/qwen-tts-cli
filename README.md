@@ -484,7 +484,7 @@ curl -sS 'http://127.0.0.1:8000/v1/jobs?status=queued,running&limit=20'
 curl -sS -X DELETE http://127.0.0.1:8000/v1/jobs/job_…
 ```
 
-状态为 `queued/running/cancel_requested/done/failed/cancelled`；内部等锁状态对 API 显示为 `queued`，`/health` 的 `queued` 计数包含它，`running` 不包含。`DELETE` 对排队作业立即返回 200 并置 `cancelled`，对运行中作业返回 202 并置 `cancel_requested`，终态返回 409。音频/字幕下载对未完成作业返回 409，对失败/取消/已清理作业返回 404。
+状态为 `queued/running/cancel_requested/done/failed/cancelled`；内部等锁状态对 API 显示为 `queued`，`/health` 的 `queued` 计数包含它，`running` 不包含。`DELETE` 对排队作业立即返回 200 并置 `cancelled`，对运行中作业返回 202 并置 `cancel_requested`，终态返回 409。音频/字幕下载对未完成作业返回 409，对失败/取消/已清理作业返回 404。`GET /v1/jobs/{id}/audio?stream=1` 使用 `Transfer-Encoding: chunked` 分块返回已完成的音频文件；不带 `stream=1` 时仍是带 `Content-Length` 的全量响应。
 
 请求校验在创建作业前完成：未知字段、错误类型/范围、非法 JSON、重复 key、`NaN`/`Infinity`、错误的 `Content-Length`/`Transfer-Encoding`/`Content-Type` 都会返回 4xx。`text` 上限 200000 字符，`instruct` 上限 20000，`metadata` 规范化后上限 4096 字节且顶层最多 64 键，请求体上限由 `--max-body-bytes` 控制（默认 1 MiB）。`queue_size > 0` 时队列满返回 429 + `Retry-After: 1`；`queue_size == 0` 时只有空闲 worker 才直接接收，否则同样 429。
 
@@ -499,7 +499,27 @@ curl -sS http://127.0.0.1:8000/v1/audio/speech \
 curl -sS http://127.0.0.1:8000/v1/models
 ```
 
-`/v1/audio/speech` 同步等待作业结束并一次性返回完整音频，支持 `wav`/`flac`。OpenAI voice 别名（`alloy/echo/fable/onyx/nova/shimmer/ash/sage/coral/ballad/verse/marin`）映射到内置音色；带 `builtin:`/`voice:`/`design:` 前缀的值原样使用，其他值按 `builtin:NAME` 解释。`speed` 只接受缺省或 `1/1.0`，`stream_format` 只接受缺省或 `"audio"`；`mp3/opus/aac/pcm`、`speed != 1`、`sse` 和未知字段返回 400。`/v1/models` 对本地 backend 返回全部模型，对远程 backend 返回当前 `--backend-model`（或默认模型）。
+`/v1/audio/speech` 支持 `response_format` = `wav`/`flac`/`mp3`/`opus`/`aac`/`pcm`（缺省 `wav`）。`mp3`/`opus`/`aac` 需要 PATH 上的 ffmpeg；缺失时该请求返回 503 `model_error`，`wav`/`flac`/`pcm` 不受影响。`pcm` 是 signed 16-bit little-endian mono，统一重采样到 24 kHz。OpenAI voice 别名（`alloy/echo/fable/onyx/nova/shimmer/ash/sage/coral/ballad/verse/marin`）映射到内置音色；带 `builtin:`/`voice:`/`design:` 前缀的值原样使用，其他值按 `builtin:NAME` 解释。`speed` 只接受缺省或 `1/1.0`，其他值和未知字段返回 400。`/v1/models` 对本地 backend 返回全部模型，对远程 backend 返回当前 `--backend-model`（或默认模型）。
+
+`stream_format` 缺省时保持原来的全量响应（`Content-Length`），显式设置后启用真·分段流式（第一段合成完就开始发送）：
+
+```bash
+# chunked 原始音频：Transfer-Encoding: chunked
+curl -sS -N http://127.0.0.1:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"第一句。第二句。","voice":"alloy","response_format":"pcm","stream_format":"audio"}' \
+  -o speech.pcm
+
+# SSE：speech.audio.delta（base64 音频）→ speech.audio.done → data: [DONE]
+curl -sS -N http://127.0.0.1:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"第一句。第二句。","voice":"alloy","response_format":"pcm","stream_format":"sse"}'
+```
+
+- SSE 事件：`speech.audio.delta` 的 `audio` 为 base64 编码的音频块，同时带 `response_format`/`sample_rate`/`channels`；`speech.audio.done` 带 `duration` 与零值 `usage`；生成失败或取消时发送 `speech.audio.error`，最后都以 `data: [DONE]` 结束。
+- 六种格式都可用于流式。`wav` 流式响应的 RIFF/data 长度字段为 `0xFFFFFFFF`（读到连接关闭为止），`flac` 流式需要 ffmpeg；`opus` 是单个连续的 Ogg Opus 流。
+- 流式作业仍会正常生成并保留 `audio.<fmt>` 产物，因此 `GET /v1/jobs/{id}/audio` 可重复下载；流式请求会多做一次编码（wire + 产物）。
+- 客户端断开或 `DELETE` 取消后，作业在下一个分段检查点停止，ffmpeg 子进程会被回收。
 
 ### Token 与网络安全
 
@@ -547,7 +567,7 @@ qtts say [TEXT | - | --file FILE | --script FILE | --stdin --jsonl]
   [--language auto|Chinese|English|...]
   [--instruct TEXT]
   [--out FILE | -] [--out-dir DIR]
-  [--format wav|flac]
+  [--format wav|flac|mp3|opus|aac|pcm]
   [--subtitle srt,vtt,ass,json]
   [--subtitle-out-prefix PREFIX | -]
   [--recipe-out FILE | -]
@@ -569,6 +589,7 @@ qtts say [TEXT | - | --file FILE | --script FILE | --stdin --jsonl]
 
 要点：
 
+- `--format` 支持 `wav`/`flac`/`mp3`/`opus`/`aac`/`pcm`；`mp3`/`opus`/`aac` 需要 PATH 上的 ffmpeg（缺失时退出 3），`pcm` 为 signed 16-bit little-endian mono @ 24 kHz，写 `-` 时直接输出原始字节。写文件时扩展名必须与格式一致；`--out` 缺省为 `out.wav`，所以非 wav 格式要显式给 `--out x.<fmt>` 或 `--out -`（脚本的 `defaults.format` 也受此约束）。
 - `--script` 接受 `.yaml/.yml/.json` 多角色脚本（见[多角色脚本](#7-多角色脚本)）；纯文本脚本仍按普通输入读取。脚本模式下 `--voice` 只作为 defaults 缺省值，`--model` 若与多模型脚本冲突会退出 2；与 TEXT/`--stdin`/`--file` 同时出现会退出 2；显式传入的 `--language/--instruct/--max-new-tokens/--pause-ms` 覆盖脚本 `defaults` 并体现在 plan/recipe 中。
 - `--design FILE.yaml` 先严格解析并 lint 设计文件，再把编译后的 instruction 作为 `design:` 音色描述；与 `--voice`/`--instruct`/`--script`/`--jsonl` 互斥。recipe 额外记录 `design.design_yaml_sha256`、`rendered_instruction_sha256` 与 `compiler_version`。
 - `--lexicon` 使用 `{"schema_version":1,"entries":[{"term","spoken"}]}`；最长匹配优先，匹配前做大小写/全角归一，重复 term 直接退出 4。TTS 读 `spoken`，字幕与 `join(cue.text)` 保持原文 `term`；缓存键包含词典内容哈希。
@@ -693,7 +714,7 @@ qtts dub build TIMELINE.srt|TIMELINE.edl
 ```text
 qtts takes list JOB_ID [--json]
 qtts takes compare JOB_ID [--ids 1,2,3] [--json]
-qtts takes promote JOB_ID --id N (--out FILE | --out -) [--format wav|flac] [--json]
+qtts takes promote JOB_ID --id N (--out FILE | --out -) [--format wav|flac|mp3|opus|aac|pcm] [--json]
 ```
 
 - `JOB_ID` 必须匹配 `[A-Za-z0-9._-]{1,64}`，只解析 `<data-dir>/takes/` 下的目录；绝对路径、`..` 穿越或符号链接退出 2，job 不存在退出 4。三个子命令都不加载任何模型。
@@ -836,7 +857,7 @@ qtts serve [--backend transformers|dashscope|vllm-omni|PLUGIN]
 qtts voice add NAME --kind clone|design ...
 qtts voice list
 qtts voice inspect NAME
-qtts voice preview NAME [--text TEXT] [--out FILE] [--format wav|flac]
+qtts voice preview NAME [--text TEXT] [--out FILE] [--format wav|flac|mp3|opus|aac|pcm]
 qtts voice rm NAME [--yes]
 qtts voice export NAME -o FILE.qttsvoice [--force] [--dry-run]
 qtts voice export --all --out-dir DIR [--force] [--dry-run]
@@ -939,7 +960,7 @@ qtts align AUDIO
 
 ```text
 qtts project init [DIR] [--force]
-  --voice REF [--language LANG] [--format wav|flac] [--max-new-tokens N]
+  --voice REF [--language LANG] [--format wav|flac|mp3|opus|aac|pcm] [--max-new-tokens N]
   [--subtitle srt,vtt,ass,json] [--granularity sentence|char|word]
   [--max-cue-chars N] [--max-line-width N] [--max-cps N]
   [--min-cue-seconds N] [--max-cue-seconds N] [--max-merge-gap-ms N]

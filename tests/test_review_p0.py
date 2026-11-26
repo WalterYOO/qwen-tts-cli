@@ -381,7 +381,7 @@ def test_per_segment_language_is_validated(tmp_path: Path):
 def test_unknown_output_suffix_is_usage_error(model_dir: Path, tmp_path: Path):
     completed = run_cli(
         model_dir, tmp_path, "say", "你好。", "--voice", "builtin:Vivian",
-        "--out", str(tmp_path / "out.mp3"), "--dry-run",
+        "--out", str(tmp_path / "out.m4a"), "--dry-run",
     )
     assert completed.returncode == 2, completed.stderr
     assert "unknown suffix" in completed.stderr

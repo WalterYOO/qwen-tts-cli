@@ -16,6 +16,7 @@ from typing import Any, Optional
 from .. import __version__
 from ..align_engine import MAX_ALIGN_SECONDS, AlignerEngine
 from ..audio_io import (
+    SUPPORTED_FORMATS,
     concat,
     duration_s,
     read_audio,
@@ -134,6 +135,7 @@ def run(
     engine_cache: Optional[dict[str, Any]] = None,
     aligner_cache: Optional[dict[str, AlignerEngine]] = None,
     cancel_check=None,
+    sink=None,
 ) -> dict[str, Any]:
     takes_spec = takes_request(args)
     if takes_spec and getattr(args, "jsonl", False):
@@ -320,8 +322,12 @@ def run(
             fmt = resolve_output_format(
                 None if out_target == "-" else out_target, args.format
             )
-        elif out_target != "-" and Path(out_target).suffix.lower() in (".wav", ".flac"):
-            fmt = resolve_output_format(out_target, None)
+        elif out_target != "-" and Path(out_target).suffix:
+            try:
+                fmt = resolve_output_format(out_target, None)
+            except UsageError:
+                # Unknown suffix keeps the plan default (pre-0.4.3 behavior).
+                fmt = resolve_output_format(None, plan.format)
         else:
             fmt = resolve_output_format(None, plan.format)
         plan.format = fmt
@@ -524,7 +530,7 @@ def run(
     segment_meta = []
     first_sr: Optional[int] = None
 
-    for seg in plan.segments:
+    for seg_index, seg in enumerate(plan.segments):
         _check_cancel(cancel_check)
         voice = seg.voice or plan.voice
         cached_path = None if cfg.no_cache else cache.lookup(seg.cache_key, "wav")
@@ -563,6 +569,13 @@ def run(
             first_sr = sr
         elif sr != first_sr:
             raise ModelError(f"segment sample rate changed: {first_sr} -> {sr}")
+        if sink is not None:
+            if seg_index == 0:
+                # sample_rate is only known once the first segment is generated.
+                sink.begin(int(sr), int(plan.leading_pause_ms or 0))
+            sink.segment(audio)
+            if seg_index < len(plan.segments) - 1:
+                sink.pause(int(seg.pause_after_ms or 0))
         segment_audio.append(audio)
         segment_meta.append(
             {
@@ -695,6 +708,8 @@ def run(
         write_audio_stdout(full, sample_rate, fmt)
     else:
         write_audio(out_target, full, sample_rate, fmt)
+    if sink is not None:
+        sink.end(int(plan.trailing_pause_ms or 0))
 
     qc_result: Optional[dict[str, Any]] = None
     qc_violations: list[dict[str, Any]] = []
@@ -1270,9 +1285,13 @@ def run_jsonl(cfg, args) -> dict[str, Any]:
             _jsonl_error(record_id, "invalid_request", "out must be a string path")
             continue
         requested_format = request.get("format") or getattr(args, "format", None)
-        if requested_format is not None and requested_format not in ("wav", "flac"):
+        if requested_format is not None and requested_format not in SUPPORTED_FORMATS:
             failed = True
-            _jsonl_error(record_id, "invalid_request", "format must be wav or flac")
+            _jsonl_error(
+                record_id,
+                "invalid_request",
+                "format must be one of " + ", ".join(SUPPORTED_FORMATS),
+            )
             continue
         if out_field:
             out_path = Path(out_field).expanduser()

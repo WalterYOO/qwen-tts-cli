@@ -571,3 +571,40 @@ def test_watch_writes_only_stderr(
     payload = json.loads(out)
     assert payload["done"] == 1
     assert "[batch]" in err
+
+
+def test_plan_accepts_lossy_formats_and_suffix(
+    capsys, tmp_path: Path, model_dir: Path
+) -> None:
+    rows = _rows(1)
+    rows[0]["format"] = "mp3"
+    rows[0]["out"] = str(tmp_path / "x.mp3")
+    out_dir = tmp_path / "out"
+    assert _run(
+        tmp_path,
+        model_dir,
+        "batch",
+        "plan",
+        str(_manifest(tmp_path, rows)),
+        "--out-dir",
+        str(out_dir),
+    ) == 0, capsys.readouterr().err
+    plan = json.loads((out_dir / "plan.json").read_text(encoding="utf-8"))
+    assert plan["jobs"][0]["format"] == "mp3"
+    assert plan["jobs"][0]["output"].endswith("x.mp3")
+
+
+def test_plan_rejects_unknown_suffix(capsys, tmp_path: Path, model_dir: Path) -> None:
+    rows = _rows(1)
+    rows[0]["out"] = str(tmp_path / "x.xyz")
+    out_dir = tmp_path / "out"
+    assert _run(
+        tmp_path,
+        model_dir,
+        "batch",
+        "plan",
+        str(_manifest(tmp_path, rows)),
+        "--out-dir",
+        str(out_dir),
+    ) == 4
+    assert "use .wav/.flac/.mp3/.opus/.aac/.pcm" in capsys.readouterr().err

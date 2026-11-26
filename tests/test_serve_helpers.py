@@ -61,6 +61,8 @@ class RecordingRunner:
         request: dict[str, Any],
         workdir: Path,
         cancel_check: Callable[[], bool],
+        *,
+        stream: Any = None,
     ) -> dict[str, Any]:
         with self._lock:
             self.active += 1
@@ -69,16 +71,23 @@ class RecordingRunner:
             self.requests.append(dict(request))
         try:
             if self.work is not None:
-                return self.work(request, workdir, cancel_check)
-            if self.delay:
+                payload = self.work(request, workdir, cancel_check)
+            elif self.delay:
                 deadline = time.monotonic() + self.delay
                 while time.monotonic() < deadline:
                     if cancel_check():
                         raise CancelledError("cancelled")
                     time.sleep(0.005)
-            if self.fail is not None:
+                payload = _success_payload(request, workdir)
+            elif self.fail is not None:
                 raise self.fail
-            return _success_payload(request, workdir)
+            else:
+                payload = _success_payload(request, workdir)
+            if stream is not None and self.fail is None:
+                stream.start(24000)
+                stream.emit(AUDIO_BYTES)
+                stream.emit(AUDIO_BYTES)
+            return payload
         finally:
             with self._lock:
                 self.active -= 1

@@ -7,6 +7,7 @@ route tables.  Every outbound string is produced by :mod:`serve.sanitize`.
 
 from __future__ import annotations
 
+import base64
 import hmac
 import json
 import re
@@ -21,14 +22,16 @@ from urllib.parse import parse_qs, urlsplit
 
 from .. import __version__
 from ..capabilities import parse_voice_ref
-from ..errors import InputError
+from ..codecs import FORMATS as AUDIO_FORMATS
+from ..codecs import LOSSY_FORMATS, require_encoder
+from ..errors import InputError, ModelError
 from .jobs import API_STATUSES, JobStore, QueueFull, StoreClosed, iso, utc_now
 from .sanitize import redact_text
 
 _LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
 _WILDCARD = frozenset({"0.0.0.0", "::"})
 _SUBTITLE_FORMATS = frozenset({"srt", "vtt", "ass", "json"})
-_FORMATS = frozenset({"wav", "flac"})
+_FORMATS = frozenset(AUDIO_FORMATS)
 _RESPONSE_FORMATS = _FORMATS
 _OPENAI_PATHS = frozenset({"/v1/audio/speech", "/v1/models"})
 _ID_RE = re.compile(r"^/v1/jobs/(job_[0-9a-f]{32})$")
@@ -42,7 +45,22 @@ _CONTENT_TYPES = {
     "ass": "text/plain; charset=utf-8",
     "json": "application/json",
 }
-_AUDIO_TYPES = {"wav": "audio/wav", "flac": "audio/flac"}
+_AUDIO_TYPES = {
+    "wav": "audio/wav",
+    "flac": "audio/flac",
+    "mp3": "audio/mpeg",
+    "opus": "audio/opus",
+    "aac": "audio/aac",
+    "pcm": "audio/pcm",
+}
+_OPENAI_CODE_STATUS = {2: 400, 3: 503, 4: 400, 5: 422, 6: 500}
+_OPENAI_CODE_KIND = {
+    2: "invalid_request",
+    3: "model_error",
+    4: "invalid_request",
+    5: "unprocessable",
+    6: "internal_error",
+}
 
 
 class HTTPFailure(Exception):
@@ -309,7 +327,7 @@ class ServeRequestHandler(BaseHTTPRequestHandler):
             self._route(method, parsed)
         except HTTPFailure as failure:
             self._send_failure(failure)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             self.close_connection = True
         except Exception as exc:  # noqa: BLE001 - never leak a traceback
             text = redact_text(
@@ -448,7 +466,7 @@ class ServeRequestHandler(BaseHTTPRequestHandler):
         match = _AUDIO_RE.match(path)
         if native_enabled and match:
             self._allow(method, "GET", path)
-            self._serve_audio(match.group(1))
+            self._serve_audio(match.group(1), parsed.query)
             return
 
         match = _SUBTITLE_RE.match(path)
@@ -633,7 +651,7 @@ class ServeRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"ok": True, "job": job.public()})
 
     # -- native: binary ----------------------------------------------------- #
-    def _serve_audio(self, job_id: str) -> None:
+    def _serve_audio(self, job_id: str, query: str = "") -> None:
         job = self.state.store.get(job_id)
         if job is None:
             raise HTTPFailure(404, "not_found", "job not found")
@@ -644,12 +662,39 @@ class ServeRequestHandler(BaseHTTPRequestHandler):
         path = self.state.store.jobs_root / job.id / f"audio.{fmt}"
         if snapshot["status"] != "done" or not path.is_file():
             raise HTTPFailure(404, "not_found", "audio not found")
-        self._send_bytes(
-            200,
-            path.read_bytes(),
-            _AUDIO_TYPES.get(fmt, "application/octet-stream"),
-            {"Cache-Control": "no-store"},
-        )
+        values = parse_qs(query, keep_blank_values=True)
+        unknown = set(values) - {"stream"}
+        if unknown:
+            raise HTTPFailure(
+                400,
+                "invalid_request",
+                f"unknown query parameter: {sorted(unknown)[0]}",
+            )
+        streaming = values.get("stream", [""])[0].lower() in ("1", "true", "yes")
+        content_type = _AUDIO_TYPES.get(fmt, "application/octet-stream")
+        if not streaming:
+            self._send_bytes(
+                200,
+                path.read_bytes(),
+                content_type,
+                {"Cache-Control": "no-store"},
+            )
+            return
+        try:
+            self._begin_chunked(200, content_type, {"Cache-Control": "no-store"})
+            with path.open("rb") as handle:
+                while True:
+                    block = handle.read(1 << 16)
+                    if not block:
+                        break
+                    self._write_chunk(block)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+        finally:
+            try:
+                self._finish_chunked()
+            except OSError:
+                pass
 
     def _serve_subtitle(self, job_id: str, fmt: str) -> None:
         job = self.state.store.get(job_id)
@@ -666,7 +711,7 @@ class ServeRequestHandler(BaseHTTPRequestHandler):
 
         body = self._read_json_body()
         try:
-            request = map_speech_request(body)
+            mapping = map_speech_request(body)
         except OpenAIRequestError as exc:
             raise HTTPFailure(
                 exc.status,
@@ -676,8 +721,23 @@ class ServeRequestHandler(BaseHTTPRequestHandler):
                 openai=True,
                 kind=exc.code,
             ) from None
+        request = mapping.request
+        fmt = request["format"]
+        if fmt in LOSSY_FORMATS or (mapping.stream is not None and fmt == "flac"):
+            try:
+                require_encoder(fmt)
+            except ModelError as exc:
+                raise HTTPFailure(
+                    503,
+                    "model_error",
+                    exc.message,
+                    openai=True,
+                    kind="model_error",
+                ) from None
         try:
-            job = self.state.store.submit(request, pin=True)
+            job = self.state.store.submit(
+                request, pin=True, stream=mapping.stream is not None
+            )
         except StoreClosed:
             raise HTTPFailure(
                 503,
@@ -697,51 +757,215 @@ class ServeRequestHandler(BaseHTTPRequestHandler):
             ) from None
         self._job_id = job.id
         try:
-            finished = self.state.store.wait(job.id)
-            if finished is None:
-                raise HTTPFailure(
-                    503,
-                    "internal",
-                    "job disappeared",
-                    openai=True,
-                    kind="internal_error",
-                )
-            snapshot = finished.public()
-            if snapshot["status"] != "done":
-                status = _openai_status(snapshot)
-                error = snapshot.get("error") or {}
-                code = _openai_code(error.get("code"), snapshot["status"])
-                if snapshot["status"] == "cancelled":
-                    status = 503
-                    code = "cancelled"
-                raise HTTPFailure(
-                    status,
-                    code,
-                    str(error.get("message") or "job failed"),
-                    openai=True,
-                    kind=str(error.get("error") or code),
-                )
-            fmt = (request or {}).get("format", "wav")
-            path = self.state.store.jobs_root / finished.id / f"audio.{fmt}"
-            if not path.is_file():
-                raise HTTPFailure(
-                    404,
-                    "not_found",
-                    "audio not found",
-                    openai=True,
-                    kind="not_found",
-                )
-            self._send_bytes(
-                200,
-                path.read_bytes(),
-                _AUDIO_TYPES.get(fmt, "application/octet-stream"),
-                {
-                    "Content-Disposition": f'attachment; filename="speech.{fmt}"',
-                    "Cache-Control": "no-store",
-                },
-            )
+            if mapping.stream is None:
+                self._openai_speech_buffered(job, fmt)
+            elif mapping.stream == "sse":
+                self._openai_speech_sse(job, fmt)
+            else:
+                self._openai_speech_audio(job, fmt)
         finally:
             self.state.store.unpin(job.id)
+
+    def _openai_speech_buffered(self, job, fmt: str) -> None:
+        finished = self.state.store.wait(job.id)
+        if finished is None:
+            raise HTTPFailure(
+                503,
+                "internal",
+                "job disappeared",
+                openai=True,
+                kind="internal_error",
+            )
+        snapshot = finished.public()
+        if snapshot["status"] != "done":
+            status = _openai_status(snapshot)
+            error = snapshot.get("error") or {}
+            code = _openai_code(error.get("code"), snapshot["status"])
+            if snapshot["status"] == "cancelled":
+                status = 503
+                code = "cancelled"
+            raise HTTPFailure(
+                status,
+                code,
+                str(error.get("message") or "job failed"),
+                openai=True,
+                kind=str(error.get("error") or code),
+            )
+        path = self.state.store.jobs_root / finished.id / f"audio.{fmt}"
+        if not path.is_file():
+            raise HTTPFailure(
+                404,
+                "not_found",
+                "audio not found",
+                openai=True,
+                kind="not_found",
+            )
+        self._send_bytes(
+            200,
+            path.read_bytes(),
+            _AUDIO_TYPES.get(fmt, "application/octet-stream"),
+            {
+                "Content-Disposition": f'attachment; filename="speech.{fmt}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    def _openai_speech_sse(self, job, fmt: str) -> None:
+        channel = job.stream
+        try:
+            self._begin_chunked(
+                200,
+                "text/event-stream; charset=utf-8",
+                {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.state.store.cancel(job.id)
+            channel.abandon()
+            return
+        sample_rate: Optional[int] = None
+        try:
+            while True:
+                if self._shutdown_requested():
+                    self.state.store.cancel(job.id)
+                    channel.abandon()
+                    break
+                event = channel.get(0.25)
+                if event is None:
+                    continue
+                if event.kind == "start":
+                    sample_rate = event.sample_rate
+                elif event.kind == "data":
+                    self._sse_event(
+                        "speech.audio.delta",
+                        {
+                            "type": "speech.audio.delta",
+                            "audio": base64.b64encode(event.data).decode("ascii"),
+                            "response_format": fmt,
+                            "sample_rate": sample_rate,
+                            "channels": 1,
+                        },
+                    )
+                elif event.kind == "done":
+                    payload: dict[str, Any] = {"type": "speech.audio.done"}
+                    if event.duration_s is not None:
+                        payload["duration"] = event.duration_s
+                    payload["usage"] = {
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "total_tokens": 0,
+                    }
+                    self._sse_event("speech.audio.done", payload)
+                    self._sse_done()
+                    break
+                elif event.kind == "cancelled":
+                    self._sse_event(
+                        "speech.audio.error",
+                        {
+                            "type": "speech.audio.error",
+                            "error": {
+                                "message": "job cancelled",
+                                "type": "cancelled",
+                                "code": "cancelled",
+                            },
+                        },
+                    )
+                    self._sse_done()
+                    break
+                else:
+                    self._sse_event(
+                        "speech.audio.error",
+                        {
+                            "type": "speech.audio.error",
+                            "error": {
+                                "message": event.message or "stream failed",
+                                "type": "server_error",
+                                "code": _stream_kind(event.code),
+                            },
+                        },
+                    )
+                    self._sse_done()
+                    break
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            self.state.store.cancel(job.id)
+            channel.abandon()
+        finally:
+            try:
+                self._finish_chunked()
+            except OSError:
+                pass
+
+    def _openai_speech_audio(self, job, fmt: str) -> None:
+        channel = job.stream
+        sample_rate: Optional[int] = None
+        received = False
+        while not received:
+            if self._shutdown_requested():
+                self.state.store.cancel(job.id)
+                channel.abandon()
+                raise HTTPFailure(
+                    503,
+                    "service_unavailable",
+                    "server is shutting down",
+                    openai=True,
+                    kind="service_unavailable",
+                )
+            event = channel.get(0.25)
+            if event is None:
+                continue
+            if event.kind == "start":
+                sample_rate = event.sample_rate
+                received = True
+            elif event.kind == "done":
+                received = True
+            elif event.kind == "cancelled":
+                raise HTTPFailure(
+                    503, "cancelled", "job cancelled", openai=True, kind="cancelled"
+                )
+            else:
+                status = _OPENAI_CODE_STATUS.get(event.code, 500)
+                kind = _stream_kind(event.code)
+                raise HTTPFailure(
+                    status,
+                    kind,
+                    event.message or "job failed",
+                    openai=True,
+                    kind=kind,
+                )
+        headers = {
+            "Content-Disposition": f'attachment; filename="speech.{fmt}"',
+            "Cache-Control": "no-store",
+        }
+        if sample_rate:
+            headers["X-Sample-Rate"] = str(sample_rate)
+        try:
+            self._begin_chunked(
+                200, _AUDIO_TYPES.get(fmt, "application/octet-stream"), headers
+            )
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.state.store.cancel(job.id)
+            channel.abandon()
+            return
+        try:
+            while True:
+                event = channel.get(0.25)
+                if event is None:
+                    if self._shutdown_requested():
+                        self.state.store.cancel(job.id)
+                        channel.abandon()
+                        break
+                    continue
+                if event.kind == "data":
+                    self._write_chunk(event.data)
+                else:
+                    break
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            self.state.store.cancel(job.id)
+            channel.abandon()
+        finally:
+            try:
+                self._finish_chunked()
+            except OSError:
+                pass
 
     def _openai_models(self) -> None:
         models = list(self.state.backend.get("models") or [])
@@ -762,6 +986,56 @@ class ServeRequestHandler(BaseHTTPRequestHandler):
         )
 
     # -- responses ---------------------------------------------------------- #
+    def _shutdown_requested(self) -> bool:
+        event = self.state.shutdown_event
+        return event is not None and event.is_set()
+
+    def _begin_chunked(
+        self,
+        status: int,
+        content_type: str,
+        headers: Optional[dict[str, str]] = None,
+    ) -> None:
+        self._response_status = int(status)
+        self._chunked_body = self.command != "HEAD"
+        try:
+            self.send_response(int(status))
+            self.send_header("Content-Type", content_type)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            for key, value in (headers or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+            raise
+        if not self._chunked_body:
+            self.close_connection = True
+
+    def _write_chunk(self, data: bytes) -> None:
+        if not getattr(self, "_chunked_body", False) or not data:
+            return
+        self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
+        self.wfile.flush()
+
+    def _finish_chunked(self) -> None:
+        if getattr(self, "_chunked_body", False):
+            self._chunked_body = False
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        self.close_connection = True
+
+    def _sse_event(self, event: str, payload: dict[str, Any]) -> None:
+        data = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+        self._write_chunk(
+            b"event: " + event.encode("ascii") + b"\ndata: " + data + b"\n\n"
+        )
+
+    def _sse_done(self) -> None:
+        self._write_chunk(b"data: [DONE]\n\n")
+
     def _send_failure(self, failure: HTTPFailure) -> None:
         if failure.openai:
             body = _openai_body(failure.message, failure.kind, failure.error)
@@ -907,7 +1181,7 @@ def _validate_job_request(body: dict[str, Any]) -> dict[str, Any]:
         raise HTTPFailure(
             400,
             "invalid_request",
-            "format must be wav or flac",
+            "format must be one of " + ", ".join(sorted(_FORMATS)),
             details={"supported": sorted(_FORMATS)},
         )
     subtitle_raw = body.get("subtitle", [])
@@ -976,6 +1250,10 @@ def _openai_status(snapshot: dict[str, Any]) -> int:
         5: 422,
         6: 500,
     }.get(code, 500)
+
+
+def _stream_kind(code: Optional[int]) -> str:
+    return _OPENAI_CODE_KIND.get(code, "internal_error")
 
 
 def _openai_code(code: Any, status: str) -> str:

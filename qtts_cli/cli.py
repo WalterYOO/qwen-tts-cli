@@ -8,6 +8,7 @@ import sys
 from typing import Optional
 
 from . import __version__
+from .audio_io import SUPPORTED_FORMATS as AUDIO_FORMATS
 from .budget import DEFAULT_MAX_NEW_TOKENS
 from .config import build_config
 from .errors import EXIT_INTERRUPT, QttsError, UsageError
@@ -170,7 +171,7 @@ def build_parser() -> argparse.ArgumentParser:
     say.add_argument("--instruct", default=argparse.SUPPRESS,
                      help="style instruction (1.7B CustomVoice / VoiceDesign)")
     say.add_argument("--out", default=None, help="output file (default: out.wav), or '-' for stdout")
-    say.add_argument("--format", choices=["wav", "flac"], help="container (default: from --out)")
+    say.add_argument("--format", choices=list(AUDIO_FORMATS), help="container (default: from --out)")
     say.add_argument("--subtitle", help="comma list of srt,vtt,ass,json")
     say.add_argument("--subtitle-out-prefix", help="prefix for subtitle files (or '-' for stdout)")
     say.add_argument("--recipe-out", help="write the reproducibility recipe here ('-' for stdout)")
@@ -459,7 +460,7 @@ def build_parser() -> argparse.ArgumentParser:
     voice_preview.add_argument("name")
     voice_preview.add_argument("--text", help="preview text")
     voice_preview.add_argument("--out", help="output file")
-    voice_preview.add_argument("--format", choices=["wav", "flac"])
+    voice_preview.add_argument("--format", choices=list(AUDIO_FORMATS))
     voice_preview.add_argument("--language", default="Chinese")
     voice_preview.add_argument("--no-save", action="store_true",
                                help="do not update the profile preview (requires --out)")
@@ -625,7 +626,7 @@ def build_parser() -> argparse.ArgumentParser:
     project_init.add_argument("--force", action="store_true")
     project_init.add_argument("--voice", help="default voice reference")
     project_init.add_argument("--language", default="auto")
-    project_init.add_argument("--format", choices=["wav", "flac"], default="wav")
+    project_init.add_argument("--format", choices=list(AUDIO_FORMATS), default="wav")
     project_init.add_argument("--max-new-tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS)
     project_init.add_argument("--subtitle", help="default subtitle formats, e.g. srt,json")
     project_init.add_argument("--granularity", choices=["sentence", "char", "word"],
@@ -929,7 +930,7 @@ def build_parser() -> argparse.ArgumentParser:
     takes_promote.add_argument("job_id")
     takes_promote.add_argument("--id", type=int, required=True, help="take id")
     takes_promote.add_argument("--out", required=True, help="destination file or '-'")
-    takes_promote.add_argument("--format", choices=["wav", "flac"],
+    takes_promote.add_argument("--format", choices=list(AUDIO_FORMATS),
                                help="must match the job format (no transcoding)")
     takes_promote.set_defaults(func=takes_cmd.promote, formatter=takes_cmd.format_result)
 

@@ -10,11 +10,15 @@ from typing import Iterable, Optional
 
 import numpy as np
 
+from .codecs import FORMATS as SUPPORTED_FORMATS
+from .codecs import decode_audio as _decode_with_ffmpeg
+from .codecs import encode_bytes as _encode_with_codecs
 from .errors import InputError, UsageError
 from .utils import atomic_write_bytes
 
-SUPPORTED_FORMATS = ("wav", "flac")
 _SUBTYPES = {"wav": "PCM_16", "flac": "PCM_16"}
+_FORMAT_LABEL = "/".join(f".{fmt}" for fmt in SUPPORTED_FORMATS)
+_EXTENSION_ALIASES = {"ogg": "opus"}
 
 
 def _sf():
@@ -27,7 +31,7 @@ def normalize_format(fmt: str) -> str:
     value = (fmt or "").lower().strip().lstrip(".")
     if value not in SUPPORTED_FORMATS:
         raise UsageError(
-            f"unsupported audio format: {fmt!r}; P0 supports wav and flac",
+            f"unsupported audio format: {fmt!r}; supported: {', '.join(SUPPORTED_FORMATS)}",
             details={"format": fmt, "supported": list(SUPPORTED_FORMATS)},
         )
     return value
@@ -43,13 +47,14 @@ def format_from_path(path: str | Path, default: str = "wav") -> str:
     suffix = Path(path).suffix.lower().lstrip(".")
     if not suffix:
         return default
-    if suffix not in SUPPORTED_FORMATS:
+    fmt = _EXTENSION_ALIASES.get(suffix, suffix)
+    if fmt not in SUPPORTED_FORMATS:
         raise UsageError(
             f"cannot infer audio format from {str(path)!r}: unknown suffix '.{suffix}'; "
-            f"use .wav/.flac or pass --format",
+            f"use {_FORMAT_LABEL} or pass --format",
             details={"path": str(path), "suffix": suffix, "supported": list(SUPPORTED_FORMATS)},
         )
-    return suffix
+    return fmt
 
 
 def resolve_output_format(path: str | Path | None, explicit: Optional[str] = None, default: str = "wav") -> str:
@@ -74,7 +79,28 @@ def read_audio(path: str | Path, *, mono: bool = True) -> tuple[np.ndarray, int]
     try:
         data, sr = _sf().read(str(p), dtype="float32", always_2d=True)
     except Exception as exc:  # soundfile raises various backend errors
-        raise InputError(f"cannot read audio file {p}: {exc}", details={"path": str(p)}) from exc
+        try:
+            inferred = format_from_path(p)
+        except UsageError:
+            inferred = None
+        if inferred == "pcm":
+            raw = p.read_bytes()
+            samples = (
+                np.frombuffer(raw[: len(raw) // 2 * 2], dtype="<i2").astype(np.float32)
+                / 32768.0
+            )
+            if mono:
+                return np.ascontiguousarray(samples, dtype=np.float32), 24000
+            return np.ascontiguousarray(samples[:, None], dtype=np.float32), 24000
+        try:
+            samples, sr = _decode_with_ffmpeg(str(p))
+        except Exception:  # keep the original, more familiar error
+            raise InputError(
+                f"cannot read audio file {p}: {exc}", details={"path": str(p)}
+            ) from exc
+        if mono:
+            return samples, int(sr)
+        return np.ascontiguousarray(samples[:, None], dtype=np.float32), int(sr)
     if mono:
         if data.shape[1] > 1:
             data = data.mean(axis=1, keepdims=True)
@@ -104,6 +130,8 @@ def audio_info(path: str | Path) -> dict:
 
 def encode_audio(samples: np.ndarray, sr: int, fmt: str) -> bytes:
     fmt = normalize_format(fmt)
+    if fmt not in _SUBTYPES:
+        return _encode_with_codecs(samples, int(sr), fmt)
     buf = io.BytesIO()
     data = np.asarray(samples, dtype=np.float32)
     if data.ndim == 1:

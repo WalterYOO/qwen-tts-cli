@@ -19,6 +19,8 @@ class SayRunner(Protocol):
         request: dict[str, Any],
         workdir: Path,
         cancel_check: Callable[[], bool],
+        *,
+        stream: Any = None,
     ) -> dict[str, Any]: ...
 
 
@@ -92,6 +94,8 @@ class InProcessSayRunner:
         request: dict[str, Any],
         workdir: Path,
         cancel_check: Callable[[], bool],
+        *,
+        stream: Any = None,
     ) -> dict[str, Any]:
         from ..commands.say import run as say_run
 
@@ -101,10 +105,25 @@ class InProcessSayRunner:
             seed=int(self.cfg.seed if seed is None else seed),
             json=False,
         )
-        return say_run(
-            cfg,
-            self._args(request, workdir),
-            engine_cache=self.engine_cache,
-            aligner_cache=self.aligner_cache,
-            cancel_check=cancel_check,
-        )
+        sink = None
+        if stream is not None:
+            from ..codecs import EncoderSink
+
+            sink = EncoderSink(
+                request["format"],
+                on_start=stream.start,
+                on_bytes=stream.emit,
+            )
+        try:
+            return say_run(
+                cfg,
+                self._args(request, workdir),
+                engine_cache=self.engine_cache,
+                aligner_cache=self.aligner_cache,
+                cancel_check=cancel_check,
+                sink=sink,
+            )
+        except BaseException:
+            if sink is not None:
+                sink.abort()
+            raise

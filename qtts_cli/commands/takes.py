@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
+from ..audio_io import format_from_path
 from ..errors import InputError, UsageError
 from ..takes import (
     TakesStore,
@@ -210,21 +211,15 @@ def _resolve_format(args, job: dict[str, Any]) -> tuple[str, Optional[Path]]:
     if args.out == "-":
         return args.format or job["format"], None
     target = Path(args.out).expanduser()
-    suffix = target.suffix.lower().lstrip(".")
-    if suffix:
-        if suffix not in ("wav", "flac"):
+    if target.suffix:
+        fmt = format_from_path(target)
+        if fmt != job["format"]:
             raise UsageError(
-                f"cannot infer audio format from {str(target)!r}: unknown suffix "
-                f"'.{suffix}'; use .wav/.flac or pass --format",
-                details={"path": str(target), "suffix": suffix},
-            )
-        if suffix != job["format"]:
-            raise UsageError(
-                f"cannot promote {job['format']} take to .{suffix}; "
+                f"cannot promote {job['format']} take to .{target.suffix.lstrip('.')}; "
                 "promote does not transcode",
                 details={"path": str(target), "job_format": job["format"]},
             )
-        return suffix, target
+        return fmt, target
     return args.format or job["format"], target
 
 
