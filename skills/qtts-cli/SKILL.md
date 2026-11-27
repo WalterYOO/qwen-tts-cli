@@ -16,7 +16,7 @@ description: >-
 长音频对齐与 `--auto-ref-text` 也会用到 ASR。
 
 命令在项目根目录执行。若 `qtts` 不在 PATH，改用 `uv run qtts` 或 `.venv/bin/qtts`，
-选定一个并全程复用。本文按 0.4.2 编写，先 `qtts --version` 核对。
+选定一个并全程复用。本文按 0.4.3 编写，先 `qtts --version` 核对。
 
 ## 最小可用路径
 
@@ -53,7 +53,10 @@ qtts say "你好，世界。" --voice builtin:Vivian --out hello.wav --subtitle 
 | `design:低沉沙哑的中年男声` | VoiceDesign | 即时生成，不落盘；可用 `voice add --kind design --materialize-clone` 固化 |
 
 - 文本流水线：规范化 → 分段/预算 → 逐段语言 → 合成 → 字幕对齐与 QC。
-- 产物三件套：`<out>.wav|flac`、`<stem>.recipe.json`、可选 `.srt/.vtt/.ass/.json`。
+- 产物三件套：`<out>.<wav|flac|mp3|opus|aac|pcm>`、`<stem>.recipe.json`、可选
+  `.srt/.vtt/.ass/.json`。`mp3/opus/aac`（以及流式 `flac`）需要 ffmpeg，缺失退出 3。
+- `serve` 的 OpenAI 端点支持六种 `response_format` 与 `stream_format: audio|sse`
+  （按句分段流式）；缺省仍是全量响应。
 - `--instruct` 只支持 1.7B CustomVoice / VoiceDesign；Base、0.6B 收到退出 4。
 - 一次生成的身份由音色 + seed + 采样 + 语言 + instruct + 模型 fingerprint 决定；
   recipe 记录这些，不要手改。

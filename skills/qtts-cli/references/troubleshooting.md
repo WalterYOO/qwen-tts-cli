@@ -16,7 +16,7 @@ qtts doctor --bench --json
 | `incomplete_models` | 权重不完整的模型列表 |
 | `models[].weights_ok` | 单个模型权重是否完整 |
 | `torch.installed` / `torch.mps` | torch 与 Apple MPS 可用性 |
-| `tools.ffmpeg` | ffmpeg 路径；m4a/mp3/mux/atempo 需要 |
+| `tools.ffmpeg` | ffmpeg 路径；m4a/mp3/mux/atempo、`say`/`serve` 的 mp3/opus/aac 与流式 flac 需要 |
 | `model_dir` | 当前解析到的模型目录 |
 | `advice` | 按环境给出的下一步建议 |
 | `warnings` | 版本组合/钉版告警 |
@@ -38,7 +38,8 @@ qtts doctor --bench --json
 - 模型目录缺失或不完整：`doctor --json` 看 `incomplete_models`、`weights_ok`；
   确认 `QTTS_MODEL_DIR`/`--model-dir`。
 - torch/依赖缺失：`torch.installed=false`，按 `advice` 安装。
-- ffmpeg 缺失：m4a/mp3/m4b/mux/atempo/bed 都需要；`tools.ffmpeg=null`。
+- ffmpeg 缺失：m4a/mp3/m4b/mux/atempo/bed 都需要；`say`/`serve` 的
+  mp3/opus/aac 与流式 flac 也需要；`tools.ffmpeg=null`。
 - dashscope 缺 `DASHSCOPE_API_KEY`；`--offline` 与远程 backend 冲突。
 - `qwen-tts` 与 `qwen-asr` 的 transformers pin 冲突是已知现象；实测 4.57.6
   可同时运行，`pip check` 报错不必修。

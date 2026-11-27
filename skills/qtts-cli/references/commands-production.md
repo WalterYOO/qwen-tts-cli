@@ -172,10 +172,15 @@ qtts serve [--backend transformers|dashscope|vllm-omni|PLUGIN]
 - 绑定非 loopback（含 `0.0.0.0`/`::`）必须给 token，否则绑定前退出 2；
   通配绑定还必须给 `--allowed-host`。没有 TLS。
 - token 用 `--token` 或 `QTTS_SERVE_TOKEN`；优先环境变量，避免 argv 泄漏。
-- 原生 API：`POST /v1/jobs`、`GET /v1/jobs/{id}`、`GET …/audio`、
-  `GET …/subtitles/{fmt}`、`DELETE /v1/jobs/{id}`、`GET /health`。
+- 原生 API：`POST /v1/jobs`、`GET /v1/jobs/{id}`、`GET …/audio[?stream=1]`、
+  `GET …/subtitles/{fmt}`、`DELETE /v1/jobs/{id}`、`GET /health`；`?stream=1`
+  以 chunked 分块下载已完成音频。
 - OpenAI 兼容：`POST /v1/audio/speech`、`GET /v1/models`；voice 别名映射到内置
-  音色；只支持 wav/flac，`speed` 只接受 1，`stream_format` 只接受 `audio`。
+  音色。`response_format` 支持 `wav/flac/mp3/opus/aac/pcm`（`pcm` 为 24 kHz
+  s16le mono）；`speed` 只接受 1。`stream_format`：缺省 = 全量响应，
+  `audio` = chunked 原始音频，`sse` = `speech.audio.delta/done/error` + `[DONE]`。
+  流式按句分段，首块在首句合成后到达；`mp3/opus/aac` 与流式 `flac` 需要 ffmpeg，
+  缺失时该请求在发头前返回 503 `model_error`。
 - 作业状态 `queued/running/cancel_requested/done/failed/cancelled`；队列满 429；
   连接超限 503。
 - 作业产物在 `<data-dir>/serve/staging|jobs/`；`--keep-jobs N` 控制 jobs 保留数，

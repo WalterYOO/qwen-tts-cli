@@ -28,7 +28,7 @@ qtts say [TEXT | - | --file FILE | --script FILE | --stdin [--jsonl]]
   [--language auto|Chinese|English|...] [--instruct TEXT]
   [--model MODEL] [--backend transformers|dashscope|vllm-omni|PLUGIN]
   [--backend-model ID]
-  [--out FILE | -] [--out-dir DIR] [--format wav|flac]
+  [--out FILE | -] [--out-dir DIR] [--format wav|flac|mp3|opus|aac|pcm]
   [--subtitle srt,vtt,ass,json]
   [--subtitle-out-prefix PREFIX | -] [--recipe-out FILE | -]
   [--granularity sentence|char|word]
@@ -45,6 +45,9 @@ qtts say [TEXT | - | --file FILE | --script FILE | --stdin [--jsonl]]
 ```
 
 - 默认输出 `out.wav`；`--out` 的已知后缀决定格式，`--format` 可显式指定。
+  后缀与 `--format` 必须一致：`--format mp3` 不给 `--out` 会因默认 `out.wav`
+  报错，需 `--out x.mp3` 或 `--out -`。`mp3/opus/aac` 需要 ffmpeg（退出 3）；
+  `pcm` 是 24 kHz s16le mono。
   默认同时写 `<stem>.recipe.json`。`--recipe-out`/`--subtitle-out-prefix` 不得指向
   输入文本或已有字幕；这些路径没有碰撞检查。
 - **非 `--script` 输入必须提供 `--voice`**；只有脚本模式能从 `defaults`/`segments`
@@ -60,7 +63,8 @@ qtts say [TEXT | - | --file FILE | --script FILE | --stdin [--jsonl]]
   需要本地 transformers；`cer` 需要本地 ASR。
 - `--dry-run` 输出计划、`will_write`、依赖与内存估算，不加载权重；但仍解析
   模型/音色，缺模型会退出 3/4。
-- `--stdin --jsonl`：每行 `{"id","text","voice"?,"out"?}`，每行结果
+- `--stdin --jsonl`：每行 `{"id","text","voice"?,"out"?,"format"?}`，`format`
+  取六种格式之一；每行结果
   `{"id","status","output","recipe","metrics"}` 或错误对象；全部成功 0，
   任一失败 6，空 stdin/启动参数错误 2。它在读取 stdin 前创建 `--out-dir`，
   且不支持 `--dry-run`；行间只拒绝同一路径，磁盘上已有文件不检查。
@@ -82,7 +86,8 @@ qtts script compile FILE -o PLAN.json [--model MODEL] [--lexicon FILE.json]
 - 脚本 schema：`schema_version: 1`；`defaults` 支持
   `voice/language/format/seed/max_new_tokens/pause_ms/instruct`；
   `segments[]` 支持 `id/text/role/voice/language/instruct/pause_after_ms/seed/max_new_tokens`。
-- `format` 是作业级参数，不能按段覆盖。缺省 `id` 生成 `s001...`。
+- `format` 是作业级参数，不能按段覆盖，取六种格式之一；缺省 `id` 生成 `s001...`。
+  `say --script` 不显式给 `--out` 时仍默认 `out.wav`，会覆盖 `defaults.format`。
 - 语法/schema/重复 id/未知字段退出 2；未知音色、能力冲突、ICL 缺 `ref_text`
   退出 4；缺 PyYAML 退出 3。
 - 多句/多 marker/预算切分时 piece 使用 `s001.p1` 等稳定后缀，
@@ -100,6 +105,7 @@ qtts batch run MANIFEST.jsonl --out-dir DIR
 
 - manifest 每行字段与 `say --stdin --jsonl` 对齐：`id` 必填且唯一；其余
   `text/voice/language/instruct/out/format/subtitle/seed/max_new_tokens/pause_ms`。
+  `format` 与 `out` 后缀都接受六种格式，且必须一致。
   默认输出 `<out-dir>/<safe id>.<format>`。`out` 是输出路径，可写绝对路径；
   相对路径相对 cwd，不是 `--out-dir`；不得指向输入/资产。
 - `plan` 完整解析、校验、编译全部行，写 `plan.json` 与 `status.jsonl`；不加载模型。
@@ -164,7 +170,7 @@ qtts voice rename OLD NEW [--dry-run]
 qtts voice tag NAME [--add TAG]... [--remove TAG]... [--set TAG]... [--clear]
   [--dry-run]
 qtts voice delete NAME [--yes] [--dry-run]
-qtts voice preview NAME [--text TEXT] [--out FILE] [--format wav|flac]
+qtts voice preview NAME [--text TEXT] [--out FILE] [--format wav|flac|mp3|opus|aac|pcm]
   [--language LANG] [--no-save]
 qtts voice export NAME -o FILE.qttsvoice [--force] [--dry-run]
 qtts voice export --all --out-dir DIR [--force] [--dry-run]
@@ -244,7 +250,7 @@ qtts design prune RUN_DIR --keep N [--dry-run | --yes] [--json]
 ```bash
 qtts takes list JOB_ID [--json]
 qtts takes compare JOB_ID [--ids 1,2,3] [--json]
-qtts takes promote JOB_ID --id N (--out FILE | --out -) [--format wav|flac] [--json]
+qtts takes promote JOB_ID --id N (--out FILE | --out -) [--format wav|flac|mp3|opus|aac|pcm] [--json]
 ```
 
 - `JOB_ID` 匹配 `[A-Za-z0-9._-]{1,64}`，只解析 `<data-dir>/takes/` 下的目录；
@@ -258,7 +264,7 @@ qtts takes promote JOB_ID --id N (--out FILE | --out -) [--format wav|flac] [--j
 ## project
 
 ```bash
-qtts project init [DIR] --voice REF [--language LANG] [--format wav|flac]
+qtts project init [DIR] --voice REF [--language LANG] [--format wav|flac|mp3|opus|aac|pcm]
   [--max-new-tokens N] [--subtitle srt,vtt,ass,json]
   [--granularity ...] [--max-cue-chars N] [--max-line-width N] [--max-cps N]
   [--min-cue-seconds N] [--max-cue-seconds N] [--max-merge-gap-ms N]
