@@ -377,6 +377,7 @@ qtts audiobook build book.yaml --out-dir build --m4b --lufs -18 \
   --bgm music.ogg --ducking-db -12
 
 # 只校验与打印计划：不加载模型、不创建目录、不写文件
+# （sglang 后端会额外跑 voice preflight，提前暴露参考音频/ICL 问题）
 qtts audiobook build book.yaml --dry-run --json
 ```
 
@@ -400,6 +401,7 @@ qtts dub build subs.srt --project dub.yaml --video movie.mp4 --bed-db -12 \
   --stems-out stems --out dub.wav
 
 # 只校验输入、音色与时间轴：不加载模型、不建目录、不写文件
+# （sglang 后端会额外跑 voice preflight，提前暴露参考音频/ICL 问题）
 qtts dub build subs.srt --project dub.yaml --dry-run --json
 ```
 
@@ -682,6 +684,7 @@ qtts audiobook build PROJECT.yaml|PROJECT.json
 - `--bitrate` 仅用于 m4a/m4b/mp3（32–320；AAC 默认 128，MP3 默认 192）。m4a/m4b/mp3 需要 ffmpeg 与对应编码器，缺失退出 3。
 - 响度默认对 m4a/m4b/mp3 与含 BGM 的项目启用，wav/flac 默认关闭；`--lufs` 开启、`--no-loudness` 关闭，二者互斥。`--true-peak` 需要响度归一化。
 - manifest 写到 `<out-dir>/<project-stem>.json`；输出已存在时需 `--force`。`--keep-stems` 保留 `segments/`、`chapters/` 与 `recipes/` 以便下次复用。
+- `--dry-run` 不加载模型、不建目录、不写文件；`sglang` 后端会额外执行 voice preflight（参考音频存在/≤10 MiB、ICL `ref_text`），缺失或越界在 dry-run 阶段就退出 4。其他后端保持只看 voice 模式。
 - 用法与参数冲突退出 2；项目/输入/BGM/路径/锁错误退出 4；模型、后端、ffmpeg 或编码失败退出 3；取消退出 130。
 
 ### `qtts dub`
@@ -707,7 +710,7 @@ qtts dub build TIMELINE.srt|TIMELINE.edl
 - `--bed-db`（-40..0）必须与 `--video` 同时使用；`--mux` 也要求 `--video` 且视频含视频流。
 - 采样率 12000–48000；`--min-speed` 与 `--max-speed` 均在 0.5–2.0 且必须 min < max；`--lufs` -40..-5、`--true-peak` -9..0。
 - 默认响度开启；`--lufs`/`--no-loudness` 互斥。wav/flac 用 soundfile，m4a/mp3 需要 ffmpeg；任意 atempo 拉伸、mux 或 bed 也需要 ffmpeg，缺失退出 3。
-- `--dry-run` 不加载模型、不建目录、不取锁，返回计划、cue 与解析后的音色/fingerprint（device 为 auto 时 fingerprint 为 null）。`--force` 覆盖已有输出并刷新缓存；`--keep-work` 保留 `<out-stem>.dub-work/`。
+- `--dry-run` 不加载模型、不建目录、不取锁，返回计划、cue 与解析后的音色/fingerprint（device 为 auto 时 fingerprint 为 null）。`sglang` 后端会额外执行 voice preflight（参考音频存在/≤10 MiB、ICL `ref_text`），缺失或越界在 dry-run 阶段就退出 4；其他后端保持只看 voice 模式。`--force` 覆盖已有输出并刷新缓存；`--keep-work` 保留 `<out-stem>.dub-work/`。
 - 输出存在且未给 `--force` 退出 4；发布顺序、逐文件原子性与 SIGKILL 说明见[视频配音](#15-视频配音dub)。输出写入/回读哈希/manifest 写入失败退出 3，时间轴 block 结构非法退出 4。
 
 ### `qtts takes`
@@ -1045,9 +1048,9 @@ qtts completion --uninstall
 - `dashscope` 读取 `DASHSCOPE_API_KEY`、可选的 `DASHSCOPE_WORKSPACE` 与 `DASHSCOPE_REGION`（默认 `cn-beijing`）。key 永不出现在 identity/报告；`--dry-run` 不要求 key 并输出 `backend.configured=false`，真实生成缺 key 退出 3，与 `--offline` 同用退出 2。`voice:`/`design:`/`--instruct` 在创建 client 前退出 4。`--takes`、`--qc --reference-voice` 与 `--select speaker-sim` 需要本地 `transformers` 后端，否则退出 2。
 - `vllm-omni` clone 从 `voice.json` 的 `source.ref_audio` 读取参考音频；路径 resolve 后必须仍在音色目录内，缺失/越界退出 4。ICL 模式还要求非空 `ref_text`。模块导入、`--dry-run` 与 `plugins list` 都不会 import `dashscope`/`vllm_omni`/`torch`/`qwen_tts`；`sglang` 后端没有任何可选运行时导入（HTTP 只用标准库 `urllib`）。
 - `sglang` 连接 `SGLANG_BASE_URL`（默认 `http://localhost:8000`，仅 http/https，拒绝 userinfo/query/fragment），`SGLANG_TIMEOUT` 默认 600 秒，可选 `SGLANG_API_KEY` 作为 Bearer（拒绝 CR/LF）。这些值在解析后端时快照，之后修改环境变量不影响已解析的 spec。`--offline`、非法 URL/超时/key 退出 2；`--backend-model` 选择服务端 checkpoint（VoiceDesign 只有 1.7B）。voice 种类与 checkpoint 不匹配（例如向 CustomVoice 服务器传 `design:`）退出 4，错误 details 带 `supported`/`model_kind`/`identity`。
-- `sglang` clone 从 `voice.json` 的 `source.ref_audio` 读取参考音频（≤10 MiB，resolve 后必须在音色目录内），以 base64 data URL 随请求发送；xvec 只发参考音频，ICL 还要求非空 `ref_text`。`voice:<name>` 按 `voice.json.kind` 解释：design recipe 走 design，finetune 因绑定本地 checkpoint 而退出 4（请在匹配的 CustomVoice 服务器上用 `builtin:<speaker>`）。
-- `sglang` 请求 `response_format=wav`、`stream=false`；服务端 `X-Request-Id`/`X-Finish-Reason` 写入 JSON，`X-Sample-Rate` 仅供诊断（以 WAV 头为准）。响应上限 512 MiB。HTTP 400/422/413 退出 4；401/403/404/407/408/429/5xx 与连接失败退出 3。
-- 不依赖 frozen prompt 的 clone 后端（`sglang`/`vllm-omni`）把 `source.ref_audio_sha256` 纳入 voice identity、cache key 与 batch `job_key`；替换参考音频即使没有 `prompt.safetensors` 也会使缓存失效。带 frozen prompt 的音色仍只以 prompt 哈希为准。
+- `sglang` clone 从 `voice.json` 的 `source.ref_audio` 读取参考音频（≤10 MiB，resolve 后必须在音色目录内），以 base64 data URL 随请求发送；xvec 只发参考音频，ICL 还要求非空 `ref_text`。MIME 由文件头判断（RIFF/WAVE、`fLaC`、`OggS`、`ID3`/MPEG），识别不了才回落 `audio/wav`。读取时会重算 sha256 并与 `source.ref_audio_sha256` 比对：手工替换 `ref.wav` 而未重跑 `qtts voice add ... --force` 会退出 4，不会带着旧身份请求（旧 profile 没有该字段时跳过校验）。`voice:<name>` 按 `voice.json.kind` 解释：design recipe 走 design，finetune 因绑定本地 checkpoint 而退出 4（请在匹配的 CustomVoice 服务器上用 `builtin:<speaker>`）。
+- `sglang` 请求 `response_format=wav`、`stream=false`；服务端 `X-Request-Id`/`X-Finish-Reason` 写入 JSON，`X-Sample-Rate` 仅供诊断（以 WAV 头为准）。`X-Finish-Reason: length` 会把“可能被截断，必要时提高 `--max-new-tokens`”加入 `warnings`（`--json` 与人类可读摘要都会显示）。成功响应上限 512 MiB，错误响应体最多读取 64 KiB。HTTP 400/422/413 退出 4；401/403/404/407/408/429/5xx 与连接失败退出 3。
+- 不依赖 frozen prompt 的 clone 后端（`sglang`/`vllm-omni`）把 `source.ref_audio_sha256` 纳入 voice identity、cache key 与 batch `job_key`。对 `sglang`，替换参考音频必须重跑 `voice add --force`；否则请求前哈希校验失败（退出 4），不会静默复用旧缓存。带 frozen prompt 的音色仍只以 prompt 哈希为准。
 - 本地 aligner、speaker-similarity QC 与 takes 始终使用 `--model-dir` 扫描到的本地模型，与 TTS 后端无关。远程后端的 payload/recipe 中 `device="remote"`、`dtype=null`。
 - `batch --resume` 会先读取已有 `plan.json`；`backend_identity` 与本次不同（旧 plan 无该字段视为 `transformers`）时在 `mkdir`/写文件前退出 2。
 

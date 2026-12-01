@@ -10,6 +10,8 @@ therefore stay runtime-free and network-free.
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import io
 import json
 import logging
@@ -46,6 +48,9 @@ DEFAULT_TIMEOUT_S = 600.0
 DEFAULT_MODEL_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
 MAX_REFERENCE_AUDIO_BYTES = 10 * 1024 * 1024
 MAX_RESPONSE_BYTES = 512 * 1024 * 1024
+# Error bodies are diagnostic only; bound them like the success path so a
+# misbehaving gateway cannot force an unbounded read.
+MAX_ERROR_BODY_BYTES = 64 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
 
 SGLANG_LANGUAGES: tuple[str, ...] = (
@@ -91,15 +96,6 @@ _MODEL_ID_RE = re.compile(
     r"(?P<variant>CustomVoice|Base|VoiceDesign)$",
     re.IGNORECASE,
 )
-
-_MEDIA_TYPES = {
-    "WAV": "audio/wav",
-    "FLAC": "audio/flac",
-    "OGG": "audio/ogg",
-    "MP3": "audio/mpeg",
-    "MPEG": "audio/mpeg",
-}
-
 
 @dataclass(frozen=True)
 class ParsedModel:
@@ -348,26 +344,35 @@ def _ref_audio_path(store: VoiceStore, name: str) -> Path:
     return candidate
 
 
-def _media_type(path: Path) -> str:
-    try:
-        import soundfile
-
-        fmt = soundfile.info(str(path)).format
-    except Exception:
+def _media_type(payload: bytes) -> str:
+    """Sniff the container from magic bytes; never depend on soundfile."""
+    if len(payload) >= 12 and payload[:4] == b"RIFF" and payload[8:12] == b"WAVE":
         return "audio/wav"
-    return _MEDIA_TYPES.get(str(fmt).upper(), "audio/wav")
+    if payload[:4] == b"fLaC":
+        return "audio/flac"
+    if payload[:4] == b"OggS":
+        return "audio/ogg"
+    if payload[:3] == b"ID3":
+        return "audio/mpeg"
+    # MPEG audio frame sync (11 set bits); catches headerless MP3 frames.
+    if len(payload) >= 2 and payload[0] == 0xFF and (payload[1] & 0xE0) == 0xE0:
+        return "audio/mpeg"
+    return "audio/wav"
 
 
-def _data_url(path: Path) -> str:
+def _read_reference(path: Path) -> bytes:
     try:
-        payload = path.read_bytes()
+        return path.read_bytes()
     except OSError as exc:
         raise InputError(
             f"cannot read reference audio {path}: {exc}",
             details={"backend": NAME, "path": str(path)},
         ) from exc
+
+
+def _data_url(payload: bytes) -> str:
     encoded = base64.b64encode(payload).decode("ascii")
-    return f"data:{_media_type(path)};base64,{encoded}"
+    return f"data:{_media_type(payload)};base64,{encoded}"
 
 
 def _check_reference_size(path: Path) -> None:
@@ -457,7 +462,7 @@ def _read_capped(response: Any) -> bytes:
 def _http_error(exc: urllib.error.HTTPError) -> QttsError:
     status = int(exc.code)
     try:
-        raw = exc.read()
+        raw = exc.read(MAX_ERROR_BODY_BYTES)
     except Exception:
         raw = b""
     finally:
@@ -582,9 +587,26 @@ class SglangBackend:
         _check_reference_size(path)
         meta = store.require(voice_name)
         source = meta.get("source") or {}
+        payload = _read_reference(path)
+        expected = source.get("ref_audio_sha256")
+        if isinstance(expected, str) and expected:
+            actual = hashlib.sha256(payload).hexdigest()
+            if not hmac.compare_digest(actual, expected):
+                raise InputError(
+                    f"voice {voice_name} reference audio changed since it was "
+                    "added; re-run `qtts voice add ... --force` to refresh the "
+                    "profile before generating",
+                    details={
+                        "backend": NAME,
+                        "voice": voice_name,
+                        "path": str(path),
+                        "expected_ref_audio_sha256": expected,
+                        "actual_ref_audio_sha256": actual,
+                    },
+                )
         mode = str(source.get("mode") or "icl").lower()
         return {
-            "data_url": _data_url(path),
+            "data_url": _data_url(payload),
             "ref_text": source.get("ref_text"),
             "x_vector_only_mode": mode != "icl",
         }

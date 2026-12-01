@@ -914,6 +914,13 @@ def build(cfg: Any, args: Any, *, runner: Any = None) -> dict[str, Any]:
             warnings.extend(resolution.warnings)
         plan.resolution = resolution
 
+    if settings.dry_run:
+        # No GenerationPlan exists yet; let backends that can validate a lone
+        # resolved voice catch missing/oversized refs before reporting success.
+        from ..backends.registry import preflight_resolved_voices
+
+        preflight_resolved_voices(resolutions.values(), cfg, args, spec)
+
     remote = bool(getattr(spec, "remote", False))
     if settings.dry_run and not synth.runtime_is_resolved(cfg, spec):
         device, dtype = None, None

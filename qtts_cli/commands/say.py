@@ -528,6 +528,7 @@ def run(
     generated_at = utc_now()
     segment_audio = []
     segment_meta = []
+    backend_warnings: list[str] = []
     first_sr: Optional[int] = None
 
     for seg_index, seg in enumerate(plan.segments):
@@ -563,6 +564,11 @@ def run(
             gen_info["cached"] = False
             # Record the exact keys the backend received (filtered sampling).
             gen_info["sampling_forwarded"] = dict(sampling)
+            if gen_info.get("finish_reason") == "length":
+                backend_warnings.append(
+                    f"segment {seg.id} ended with finish_reason=length; the "
+                    "audio may be truncated - raise --max-new-tokens if needed"
+                )
             if not cfg.no_cache:
                 _cache_segment(cache, seg.cache_key, audio, sr)
         if first_sr is None:
@@ -609,7 +615,7 @@ def run(
     full = concat(parts, sample_rate) if len(parts) > 1 else core
     total_s = duration_s(full, sample_rate)
 
-    warnings = list(plan.warnings)
+    warnings = list(plan.warnings) + backend_warnings
     subtitle_files: dict[str, str] = {}
     align_info: dict[str, Any] = {}
     coverages: list[float] = []

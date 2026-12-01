@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import sys
@@ -31,6 +32,9 @@ from qtts_cli.errors import (
 from qtts_cli.plan import VoiceResolution, resolve_voice
 from qtts_cli.capabilities import parse_voice_ref
 from qtts_cli.voice_store import VoiceStore
+
+
+BASE_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 
 
 # --------------------------------------------------------------------------- #
@@ -610,6 +614,7 @@ def _http_error(status, body):
         (408, ModelError, 3),
         (429, ModelError, 3),
         (500, ModelError, 3),
+        (502, ModelError, 3),
         (503, ModelError, 3),
         (418, InputError, 4),
     ],
@@ -669,6 +674,34 @@ def test_http_413_has_proxy_hint(monkeypatch):
         _backend().generate(text="hi", language="English", mode="builtin", speaker="Vivian")
     assert excinfo.value.code == 4
     assert "client_max_body_size" in excinfo.value.message
+
+
+class _TrackingBody(io.BytesIO):
+    def __init__(self, data):
+        super().__init__(data)
+        self.read_sizes = []
+
+    def read(self, n=-1):
+        self.read_sizes.append(n)
+        return super().read(n)
+
+
+def test_http_error_body_read_is_bounded(monkeypatch):
+    body = _TrackingBody(b"x" * (4 * 1024 * 1024))
+    error = urllib.error.HTTPError(
+        "http://localhost:8000/v1/audio/speech",
+        500,
+        "err",
+        {"Content-Type": "text/html"},
+        body,
+    )
+    monkeypatch.setattr(sg, "_urlopen", _FakeHTTP(error=error))
+    with pytest.raises(ModelError) as excinfo:
+        _backend().generate(
+            text="hi", language="English", mode="builtin", speaker="Vivian"
+        )
+    assert body.read_sizes == [sg.MAX_ERROR_BODY_BYTES]
+    assert len(excinfo.value.message) < 1024
 
 
 def test_network_errors_are_model_errors(monkeypatch):
@@ -911,6 +944,87 @@ def test_preflight_voice_ref_store_mapping(tmp_path):
     # store=None keeps the historic behavior.
     with pytest.raises(CapabilityError):
         preflight_voice_ref("voice:design-v", design_spec)
+
+
+def test_preflight_voice_ref_dashscope_finetune_hint(tmp_path):
+    store = VoiceStore(tmp_path / "data")
+    _write_voice(
+        store, "ft", kind="finetune", source={"type": "finetune"}, ref_bytes=None
+    )
+    spec = resolve_backend("dashscope", SimpleNamespace(), _args())
+    with pytest.raises(CapabilityError) as excinfo:
+        preflight_voice_ref("voice:ft", spec, store)
+    assert "dashscope cannot load local finetune checkpoints" in excinfo.value.message
+    assert "builtin:<voice-id>" in excinfo.value.message
+    assert excinfo.value.details["backend"] == "dashscope"
+    assert excinfo.value.details["kind"] == "finetune"
+    assert excinfo.value.details["identity"].startswith("dashscope:")
+
+
+def test_clone_reference_hash_is_verified(tmp_path):
+    store = VoiceStore(tmp_path / "data")
+    original = b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 64
+    digest = hashlib.sha256(original).hexdigest()
+    _write_voice(
+        store,
+        "alice",
+        source={
+            "type": "clone",
+            "mode": "xvec",
+            "ref_audio": "ref.wav",
+            "ref_audio_sha256": digest,
+        },
+        ref_bytes=original,
+    )
+    backend = _backend(BASE_MODEL)
+    items = backend.build_clone_prompt_items(store, "alice")
+    assert items["data_url"].startswith("data:audio/wav;base64,")
+    encoded = items["data_url"].split(",", 1)[1]
+    assert base64.b64decode(encoded) == original
+
+    tampered = original + b"tampered"
+    (store.dir_for("alice") / "ref.wav").write_bytes(tampered)
+    with pytest.raises(InputError) as excinfo:
+        backend.build_clone_prompt_items(store, "alice")
+    assert "voice add" in excinfo.value.message
+    assert "--force" in excinfo.value.message
+    assert excinfo.value.details["expected_ref_audio_sha256"] == digest
+    assert excinfo.value.details["actual_ref_audio_sha256"] == hashlib.sha256(
+        tampered
+    ).hexdigest()
+
+    # Profiles created before the field existed cannot be verified; keep
+    # accepting them rather than breaking every legacy voice.
+    _write_voice(
+        store,
+        "legacy",
+        source={"type": "clone", "mode": "xvec", "ref_audio": "ref.wav"},
+        ref_bytes=b"RIFF\x00\x00\x00\x00WAVElegacy",
+    )
+    backend.build_clone_prompt_items(store, "legacy")
+
+
+@pytest.mark.parametrize(
+    "payload,media_type",
+    [
+        (b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 64, "audio/wav"),
+        (b"fLaC" + b"\x00" * 64, "audio/flac"),
+        (b"OggS" + b"\x00" * 64, "audio/ogg"),
+        (b"ID3\x04\x00\x00\x00\x00\x00\x00" + b"\x00" * 64, "audio/mpeg"),
+        (b"\xff\xfb\x90\x00" + b"\x00" * 64, "audio/mpeg"),
+        (b"not-audio", "audio/wav"),
+    ],
+)
+def test_reference_media_type_sniffed_from_magic(tmp_path, payload, media_type):
+    store = VoiceStore(tmp_path / "data")
+    _write_voice(
+        store,
+        "v",
+        source={"type": "clone", "mode": "xvec", "ref_audio": "ref.wav"},
+        ref_bytes=payload,
+    )
+    items = _backend(BASE_MODEL).build_clone_prompt_items(store, "v")
+    assert items["data_url"].startswith(f"data:{media_type};base64,")
 
 
 def test_clone_identity_includes_ref_audio_when_prompt_less(tmp_path):

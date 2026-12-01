@@ -181,6 +181,7 @@ def _sglang_spec(cfg, args) -> BackendSpec:
         strict_speakers=False,
         require_clone_prompt=False,
         preflight=sglang_backend.preflight,
+        preflight_resolved=True,
         runtime_module=None,
         configured=sglang_backend.configured,
     )
@@ -394,3 +395,29 @@ def run_preflight(plan, cfg, args, spec: BackendSpec) -> None:
                 f"{type(exc).__name__}: {exc}",
                 details={"backend": spec.name},
             ) from exc
+
+
+def preflight_resolved_voices(voices, cfg, args, spec: BackendSpec) -> None:
+    """Run backend preflight for already-resolved voices.
+
+    ``audiobook build --dry-run`` and ``dub build --dry-run`` resolve voices
+    but never build a ``GenerationPlan``. Backends that opt in via
+    ``spec.preflight_resolved`` are validated against a synthetic one-voice
+    plan so missing/oversized reference audio and bad ICL settings still fail
+    before any work starts.
+    """
+    if spec.preflight is None or not spec.preflight_resolved:
+        return
+    from types import SimpleNamespace
+
+    seen: set[int] = set()
+    for voice in voices:
+        if id(voice) in seen:
+            continue
+        seen.add(id(voice))
+        run_preflight(
+            SimpleNamespace(voice=voice, segments=[], instruct=None),
+            cfg,
+            args,
+            spec,
+        )

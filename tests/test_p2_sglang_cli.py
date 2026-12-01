@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -69,16 +71,17 @@ class _Response:
 
 
 class _FakeSglang:
-    def __init__(self, payload=None):
+    def __init__(self, payload=None, *, finish_reason="stop"):
         self.calls = []
         self.payload = _wav_bytes() if payload is None else payload
+        self.finish_reason = finish_reason
 
     def __call__(self, request, timeout):
         self.calls.append((request, timeout))
         return _Response(
             self.payload,
             {
-                "X-Finish-Reason": "stop",
+                "X-Finish-Reason": self.finish_reason,
                 "X-Request-Id": "req-cli",
                 "X-Sample-Rate": "24000",
             },
@@ -418,6 +421,40 @@ def test_say_dry_run_reports_sglang_metadata(monkeypatch, tmp_path, capsys):
     assert payload["dependencies"]["tts"] is None
 
 
+def test_say_dry_run_imports_no_optional_runtimes(monkeypatch, tmp_path):
+    code = f"""
+import sys
+from qtts_cli.cli import main
+
+rc = main([
+    "say", "--dry-run", "--backend", "sglang",
+    "--voice", "builtin:Vivian", "你好", "--json",
+    "--model-dir", {str(tmp_path / "models")!r},
+    "--data-dir", {str(tmp_path / "data")!r},
+    "--cache-dir", {str(tmp_path / "cache")!r},
+])
+assert rc == 0, rc
+forbidden = {{"torch", "qwen_tts", "qwen_asr", "vllm_omni"}} & set(sys.modules)
+assert not forbidden, forbidden
+print("clean")
+"""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("SGLANG_")
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(Path(__file__).resolve().parents[1]),
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.rstrip().endswith("clean")
+
+
 def test_say_builtin_end_to_end_writes_audio_and_recipe(
     monkeypatch, tmp_path, capsys
 ):
@@ -484,6 +521,108 @@ def test_say_clone_end_to_end_sends_reference_data_url(
     reference = body["references"][0]
     assert reference["audio_path"].startswith("data:")
     assert "text" not in reference
+
+
+def test_say_stored_design_on_voicedesign_sends_description(
+    monkeypatch, tmp_path, capsys
+):
+    description = "温柔、自然的年轻女声"
+    _write_voice(
+        tmp_path,
+        "design-v",
+        kind="design",
+        source={"type": "design", "description": description},
+        ref=None,
+    )
+    calls = _FakeSglang()
+    monkeypatch.setattr(sg, "_urlopen", calls)
+    out = tmp_path / "out.wav"
+    rc = _run(
+        monkeypatch,
+        tmp_path,
+        "say",
+        "你好",
+        "--backend",
+        "sglang",
+        "--backend-model",
+        DESIGN_MODEL,
+        "--voice",
+        "voice:design-v",
+        "--out",
+        str(out),
+        "--json",
+    )
+    assert rc == 0
+    capsys.readouterr()
+    assert out.is_file()
+    body = calls.body()
+    assert body["task_type"] == "VoiceDesign"
+    assert body["instructions"] == description
+    assert "voice" not in body
+    assert "references" not in body
+
+
+def test_say_clone_with_instruct_is_rejected(
+    monkeypatch, tmp_path, capsys
+):
+    """R10: ``say`` does not silently drop instruct on Base checkpoints."""
+    _write_voice(tmp_path, "alice")
+    calls = _FakeSglang()
+    monkeypatch.setattr(sg, "_urlopen", calls)
+    rc = _run(
+        monkeypatch,
+        tmp_path,
+        "say",
+        "你好",
+        "--backend",
+        "sglang",
+        "--backend-model",
+        BASE_MODEL,
+        "--voice",
+        "voice:alice",
+        "--instruct",
+        "happy",
+        "--out",
+        str(tmp_path / "out.wav"),
+        "--json",
+    )
+    assert rc == 4
+    assert calls.calls == []
+    payload = _error_json(capsys)
+    assert "--instruct" in payload["message"]
+
+
+def test_finish_reason_length_emits_user_visible_warning(
+    monkeypatch, tmp_path, capsys
+):
+    calls = _FakeSglang(finish_reason="length")
+    monkeypatch.setattr(sg, "_urlopen", calls)
+    common = [
+        "say",
+        "你好",
+        "--backend",
+        "sglang",
+        "--voice",
+        "builtin:Vivian",
+        "--no-cache",
+    ]
+    out = tmp_path / "out.wav"
+    rc = _run(monkeypatch, tmp_path, *common, "--out", str(out), "--json")
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert any(
+        "finish_reason=length" in warning and "--max-new-tokens" in warning
+        for warning in payload["warnings"]
+    )
+
+    out2 = tmp_path / "out2.wav"
+    rc = _run(monkeypatch, tmp_path, *common, "--out", str(out2))
+    assert rc == 0
+    captured = capsys.readouterr()
+    # The existing human formatter appends plan/generation warnings after the
+    # summary; ``--json`` carries them in ``warnings`` (asserted above).
+    assert "finish_reason=length" in captured.out
+    assert "--max-new-tokens" in captured.out
 
 
 @pytest.mark.parametrize(
@@ -585,6 +724,101 @@ def test_batch_missing_voice_keeps_manifest_line_and_id(
     assert not run_dir.exists()
 
 
+def _batch_manifest(tmp_path):
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text(
+        json.dumps({"id": "a", "text": "你好", "voice": "builtin:Vivian"}) + "\n",
+        encoding="utf-8",
+    )
+    return manifest
+
+
+def test_batch_plan_offline_with_sglang_is_exit_two(
+    monkeypatch, tmp_path, capsys
+):
+    manifest = _batch_manifest(tmp_path)
+    run_dir = tmp_path / "run"
+    rc = _run(
+        monkeypatch,
+        tmp_path,
+        "batch",
+        "plan",
+        str(manifest),
+        "--out-dir",
+        str(run_dir),
+        "--backend",
+        "sglang",
+        "--offline",
+        "--json",
+    )
+    assert rc == 2
+    assert not run_dir.exists()
+    assert _error_json(capsys)["code"] == 2
+
+
+def test_batch_resume_rejects_sglang_identity_change(
+    monkeypatch, tmp_path, capsys
+):
+    manifest = _batch_manifest(tmp_path)
+    run_dir = tmp_path / "run"
+    rc = _run(
+        monkeypatch,
+        tmp_path,
+        "batch",
+        "plan",
+        str(manifest),
+        "--out-dir",
+        str(run_dir),
+        "--backend",
+        "sglang",
+        "--json",
+    )
+    assert rc == 0
+    capsys.readouterr()
+    plan_before = (run_dir / "plan.json").read_bytes()
+    status_before = (run_dir / "status.jsonl").read_bytes()
+
+    monkeypatch.setenv("SGLANG_BASE_URL", "http://other:9999")
+    rc = _run(
+        monkeypatch,
+        tmp_path,
+        "batch",
+        "run",
+        str(manifest),
+        "--out-dir",
+        str(run_dir),
+        "--resume",
+        "--backend",
+        "sglang",
+        "--json",
+    )
+    assert rc == 2
+    assert (run_dir / "plan.json").read_bytes() == plan_before
+    assert (run_dir / "status.jsonl").read_bytes() == status_before
+    capsys.readouterr()
+
+    monkeypatch.delenv("SGLANG_BASE_URL", raising=False)
+    rc = _run(
+        monkeypatch,
+        tmp_path,
+        "batch",
+        "run",
+        str(manifest),
+        "--out-dir",
+        str(run_dir),
+        "--resume",
+        "--backend",
+        "sglang",
+        "--backend-model",
+        BASE_MODEL,
+        "--json",
+    )
+    assert rc == 2
+    assert (run_dir / "plan.json").read_bytes() == plan_before
+    assert (run_dir / "status.jsonl").read_bytes() == status_before
+    capsys.readouterr()
+
+
 def test_audiobook_offline_with_sglang_is_exit_two(monkeypatch, tmp_path, capsys):
     from audiobook_utils import inline_project
 
@@ -628,6 +862,71 @@ def test_dub_offline_with_sglang_is_exit_two(monkeypatch, tmp_path, capsys):
     payload = _error_json(capsys)
     assert "offline" in payload["message"]
     assert not (tmp_path / "out.wav").exists()
+
+
+def test_audiobook_dry_run_runs_sglang_preflight(
+    monkeypatch, tmp_path, capsys
+):
+    from audiobook_utils import inline_project
+
+    project = inline_project(
+        tmp_path,
+        chapters=[{"title": "Chapter 1", "text": "Hello.", "voice": "voice:alice"}],
+    )
+    _write_voice(tmp_path, "alice", ref=None)
+    args = [
+        "audiobook",
+        "build",
+        str(project),
+        "--dry-run",
+        "--backend",
+        "sglang",
+        "--backend-model",
+        BASE_MODEL,
+        "--json",
+    ]
+    rc = _run(monkeypatch, tmp_path, *args)
+    assert rc == 4
+    assert "reference audio not found" in _error_json(capsys)["message"]
+
+    (tmp_path / "data" / "voices" / "alice" / "ref.wav").write_bytes(
+        _wav_bytes(samples=48)
+    )
+    rc = _run(monkeypatch, tmp_path, *args)
+    assert rc == 0
+    capsys.readouterr()
+
+
+def test_dub_dry_run_runs_sglang_preflight(monkeypatch, tmp_path, capsys):
+    from dub_utils import write_srt
+
+    timeline = write_srt(tmp_path / "t.srt", [(1, 0.0, 1.0, "hello")])
+    _write_voice(tmp_path, "alice", ref=None)
+    args = [
+        "dub",
+        "build",
+        str(timeline),
+        "--voice",
+        "voice:alice",
+        "--out",
+        str(tmp_path / "out.wav"),
+        "--dry-run",
+        "--backend",
+        "sglang",
+        "--backend-model",
+        BASE_MODEL,
+        "--json",
+    ]
+    rc = _run(monkeypatch, tmp_path, *args)
+    assert rc == 4
+    assert "reference audio not found" in _error_json(capsys)["message"]
+
+    (tmp_path / "data" / "voices" / "alice" / "ref.wav").write_bytes(
+        _wav_bytes(samples=48)
+    )
+    rc = _run(monkeypatch, tmp_path, *args)
+    assert rc == 0
+    capsys.readouterr()
 
 
 # --------------------------------------------------------------------------- #
