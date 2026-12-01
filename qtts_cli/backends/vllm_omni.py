@@ -6,10 +6,12 @@ module import, ``--dry-run`` and ``plugins list`` never touch it.
 
 from __future__ import annotations
 
+import json
 import math
+import os
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 
@@ -18,8 +20,12 @@ from ..errors import InputError, ModelError, QttsError
 from ..voice_store import VoiceStore
 from .base import BackendCapabilities
 
+# Legacy placeholder length for vllm-omni releases without a prompt-length
+# estimator (also the default ``max_new_tokens`` when the caller omits one).
 PROMPT_TOKEN_LENGTH = 2048
 TASKS = {"builtin": "CustomVoice", "design": "VoiceDesign", "clone": "Base"}
+
+_UNSET = object()
 
 CAPABILITIES = BackendCapabilities(
     modes=frozenset({"builtin", "clone", "design"}),
@@ -38,6 +44,86 @@ def _default_omni_factory(model: str, extra: dict[str, Any]):
 
 # Tests replace this seam.
 _omni_factory = _default_omni_factory
+
+
+def _first(value: Any, default: Any = None) -> Any:
+    """Unwrap vllm-omni's singleton-list request convention."""
+    if isinstance(value, (list, tuple)):
+        return value[0] if value else default
+    return default if value is None else value
+
+
+def _codec_frame_rate(model: str) -> Optional[float]:
+    """Codec frames per second, read from the speech tokenizer config."""
+    path = os.path.join(model, "speech_tokenizer", "config.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            config = json.load(fh)
+        sample_rate = float(config["output_sample_rate"])
+        downsample = float(config["encode_downsample_rate"])
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    if sample_rate <= 0 or downsample <= 0:
+        return None
+    return sample_rate / downsample
+
+
+def _default_prompt_len_estimator(model: str) -> Callable[[dict[str, Any]], int]:
+    """Build a placeholder-length estimator for an installed vllm-omni.
+
+    vllm-omni >= 0.34 expects ``prompt_token_ids`` to be a placeholder whose
+    length mirrors the model-side ``inputs_embeds``; a fixed length truncates
+    generation. Older releases have no estimator and keep using the legacy
+    2048-token convention.
+    """
+    from transformers import AutoTokenizer
+    from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
+        Qwen3TTSPromptEmbedsBuilder,
+    )
+
+    with open(os.path.join(model, "config.json"), encoding="utf-8") as fh:
+        talker = (json.load(fh) or {}).get("talker_config") or {}
+    codec_language_id = talker.get("codec_language_id")
+    spk_is_dialect = talker.get("spk_is_dialect")
+    frame_rate = _codec_frame_rate(model)
+    tokenizer = AutoTokenizer.from_pretrained(
+        model, trust_remote_code=True, use_fast=True, padding_side="left"
+    )
+
+    def tokenize_prompt(text: str) -> list[int]:
+        return tokenizer(text, padding=False)["input_ids"]
+
+    def estimate_ref_code_len(ref_audio: Any) -> Optional[int]:
+        path = _first(ref_audio)
+        if frame_rate is None or not isinstance(path, (str, os.PathLike)):
+            return None
+        import soundfile as sf
+
+        with sf.SoundFile(os.fspath(path)) as handle:
+            frames = len(handle)
+            sample_rate = handle.samplerate
+        if frames <= 0 or sample_rate <= 0:
+            return None
+        return math.ceil(frames / float(sample_rate) * frame_rate)
+
+    def estimate(additional: dict[str, Any]) -> int:
+        task = str(_first(additional.get("task_type"), "CustomVoice"))
+        return int(
+            Qwen3TTSPromptEmbedsBuilder.estimate_prompt_len_from_additional_information(
+                additional_information=additional,
+                task_type=task,
+                tokenize_prompt=tokenize_prompt,
+                codec_language_id=codec_language_id,
+                spk_is_dialect=spk_is_dialect,
+                estimate_ref_code_len=estimate_ref_code_len,
+            )
+        )
+
+    return estimate
+
+
+# Tests replace this seam.
+_prompt_len_estimator_factory = _default_prompt_len_estimator
 
 
 def _to_numpy(chunk: Any) -> np.ndarray:
@@ -154,6 +240,7 @@ class VllmOmniBackend:
         self.device: Optional[str] = None
         self.dtype_name: Optional[str] = None
         self.load_ms: Optional[float] = None
+        self._prompt_len_estimator: Any = _UNSET
 
     def load(self) -> "VllmOmniBackend":
         if self.model is not None:
@@ -222,6 +309,43 @@ class VllmOmniBackend:
             ]
         return additional
 
+    def _get_prompt_len_estimator(self) -> Optional[Callable[[dict[str, Any]], int]]:
+        """Return a placeholder-length estimator, or ``None`` for old releases.
+
+        A vllm-omni too old to ship the prompt-embeds builder keeps the legacy
+        fixed length it expects. Anything else failing is an error: silently
+        truncating generation on a modern install would be worse.
+        """
+        if self._prompt_len_estimator is _UNSET:
+            try:
+                estimator = _prompt_len_estimator_factory(str(self.model_info.path))
+            except (ImportError, AttributeError):
+                # Older vllm-omni: no prompt-embeds builder to estimate from.
+                estimator = None
+            except Exception as exc:
+                raise ModelError(
+                    f"cannot set up vllm-omni prompt length estimation: {exc}"
+                ) from exc
+            self._prompt_len_estimator = estimator
+        return self._prompt_len_estimator
+
+    def _placeholder_length(self, additional: dict[str, Any]) -> int:
+        estimator = self._get_prompt_len_estimator()
+        if estimator is None:
+            return PROMPT_TOKEN_LENGTH
+        try:
+            length = int(estimator(additional))
+        except Exception as exc:
+            raise ModelError(
+                f"cannot compute vllm-omni prompt placeholder length: {exc}"
+            ) from exc
+        if length <= 0:
+            raise ModelError(
+                "vllm-omni prompt placeholder length must be positive, "
+                f"got {length}"
+            )
+        return length
+
     def generate(
         self,
         *,
@@ -247,7 +371,7 @@ class VllmOmniBackend:
             max_new_tokens=max_new_tokens,
         )
         inputs = {
-            "prompt_token_ids": [0] * PROMPT_TOKEN_LENGTH,
+            "prompt_token_ids": [0] * self._placeholder_length(additional),
             "additional_information": additional,
         }
         started = time.perf_counter()

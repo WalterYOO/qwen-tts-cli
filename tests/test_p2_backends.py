@@ -321,6 +321,89 @@ def test_vllm_builtin_additional_information_is_field_by_field():
     assert info["backend"] == "vllm-omni"
 
 
+def _patched_backend(monkeypatch, factory):
+    monkeypatch.setattr(vo, "_prompt_len_estimator_factory", factory)
+    backend = vo.VllmOmniBackend(None, _base_model())
+    omni = _Omni([_Stage(np.ones(8, dtype=np.float32), 24000)])
+    backend.model = omni
+    return backend, omni
+
+
+def test_vllm_placeholder_length_comes_from_estimator(monkeypatch):
+    factory_calls = []
+    estimate_calls = []
+
+    def factory(model):
+        factory_calls.append(model)
+
+        def estimate(additional):
+            estimate_calls.append(additional)
+            return 38
+
+        return estimate
+
+    backend, omni = _patched_backend(monkeypatch, factory)
+    backend.generate(
+        text="hello", language="English", mode="builtin", speaker="Vivian"
+    )
+    assert omni.inputs[0]["prompt_token_ids"] == [0] * 38
+    assert estimate_calls[0]["text"] == ["hello"]
+
+    backend.generate(
+        text="again", language="English", mode="builtin", speaker="Vivian"
+    )
+    assert omni.inputs[0]["prompt_token_ids"] == [0] * 38
+    assert factory_calls == [str(_base_model().path)]
+
+
+def test_vllm_placeholder_length_falls_back_without_estimator(monkeypatch):
+    def factory(model):
+        raise ImportError("vllm-omni is not installed")
+
+    backend, omni = _patched_backend(monkeypatch, factory)
+    backend.generate(
+        text="hello", language="English", mode="builtin", speaker="Vivian"
+    )
+    assert omni.inputs[0]["prompt_token_ids"] == [0] * vo.PROMPT_TOKEN_LENGTH
+
+
+def test_vllm_estimator_setup_failure_is_a_model_error(monkeypatch):
+    def factory(model):
+        raise OSError("unreadable config.json")
+
+    backend, _omni = _patched_backend(monkeypatch, factory)
+    with pytest.raises(ModelError, match="prompt length estimation"):
+        backend.generate(
+            text="hello", language="English", mode="builtin", speaker="Vivian"
+        )
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_vllm_placeholder_length_must_be_positive(monkeypatch, value):
+    def factory(model):
+        return lambda additional: value
+
+    backend, _omni = _patched_backend(monkeypatch, factory)
+    with pytest.raises(ModelError):
+        backend.generate(
+            text="hello", language="English", mode="builtin", speaker="Vivian"
+        )
+
+
+def test_vllm_placeholder_estimation_failure_is_a_model_error(monkeypatch):
+    def factory(model):
+        def estimate(additional):
+            raise ValueError("boom")
+
+        return estimate
+
+    backend, _omni = _patched_backend(monkeypatch, factory)
+    with pytest.raises(ModelError, match="placeholder length"):
+        backend.generate(
+            text="hello", language="English", mode="builtin", speaker="Vivian"
+        )
+
+
 def test_vllm_design_additional_information():
     _backend, omni, _audio, _sr, _info = _generate("design", instruct="warm")
     assert omni.inputs[0]["additional_information"] == {
