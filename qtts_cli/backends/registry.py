@@ -13,12 +13,13 @@ from typing import Any, Callable, Optional
 from ..catalog import ModelInfo, scan
 from ..errors import CapabilityError, ModelError, UsageError
 from . import dashscope as dashscope_backend
+from . import openai_compat as openai_backend
 from . import vllm_omni as vllm_backend
 from .base import TTS_MODES, BackendSpec, validate_spec_models
 from .transformers import CAPABILITIES as TRANSFORMERS_CAPABILITIES
 from .transformers import TransformersBackend
 
-BUILTIN_NAMES = ("transformers", "dashscope", "vllm-omni")
+BUILTIN_NAMES = ("transformers", "dashscope", "vllm-omni", "openai")
 
 
 def builtin_backends() -> dict[str, Callable[[Any, Any], BackendSpec]]:
@@ -26,6 +27,7 @@ def builtin_backends() -> dict[str, Callable[[Any, Any], BackendSpec]]:
         "transformers": _transformers_spec,
         "dashscope": _dashscope_spec,
         "vllm-omni": _vllm_spec,
+        "openai": _openai_spec,
     }
 
 
@@ -67,10 +69,11 @@ def _check_model_flags(name: str, args, cfg=None) -> Optional[str]:
         if backend_model is not None:
             raise UsageError("--backend-model is not valid for the vllm-omni backend")
         return None
-    if name == "dashscope":
+    if name in ("dashscope", "openai"):
         if local_model is not None:
             raise UsageError(
-                "--model selects a local model; use --backend-model for dashscope"
+                "--model selects a local model; use --backend-model for "
+                f"{name}"
             )
         return backend_model
     if local_model is not None:
@@ -121,6 +124,30 @@ def _dashscope_spec(cfg, args) -> BackendSpec:
         preflight=dashscope_backend.preflight,
         runtime_module="dashscope",
         configured=lambda: bool(os.environ.get("DASHSCOPE_API_KEY")),
+    )
+
+
+def _openai_spec(cfg, args) -> BackendSpec:
+    backend_model = _check_model_flags("openai", args, cfg)
+    base = openai_backend.base_url()
+    if base:
+        openai_backend.validate_base_url(base)
+    model_id = backend_model or os.environ.get("QTTS_OPENAI_MODEL") or ""
+    tag = openai_backend.cache_tag()
+    return BackendSpec(
+        name="openai",
+        identity=openai_backend.backend_identity(base, model_id, tag),
+        models=openai_backend.synthetic_models(model_id, base, tag),
+        capabilities=openai_backend.CAPABILITIES,
+        create=lambda cfg_, model_: openai_backend.OpenAICompatBackend(
+            cfg_, model_
+        ),
+        remote=True,
+        strict_speakers=False,
+        require_clone_prompt=False,
+        preflight=openai_backend.preflight,
+        runtime_module=None,
+        configured=lambda: bool(openai_backend.base_url()),
     )
 
 

@@ -11,7 +11,7 @@ import pytest
 from qtts_cli.capabilities import parse_voice_ref
 from qtts_cli.cli import main
 from qtts_cli.commands import say as say_cmd
-from qtts_cli.errors import InputError
+from qtts_cli.errors import CapabilityError, InputError
 from qtts_cli.plan import resolve_voice
 from qtts_cli.utils import sha256_file, sha256_text
 from qtts_cli.voice_store import VoiceStore
@@ -90,6 +90,19 @@ def test_resolve_returns_builtin_canonical_speaker(tmp_path: Path):
         resolution.identity["checkpoint_sha256"]
         == meta["source"]["checkpoint_sha256"]
     )
+
+
+def test_remote_backend_rejects_finetune_before_loading(tmp_path: Path):
+    store, _, _ = make_profile(tmp_path)
+    with pytest.raises(CapabilityError, match="finetune checkpoint") as exc:
+        resolve_voice(
+            [],
+            store,
+            parse_voice_ref("voice:alice"),
+            allow_finetune=False,
+        )
+    assert exc.value.code == 4
+    assert "builtin:<SPEAKER>" in exc.value.message
 
 
 def test_missing_path_config_and_speaker_are_4(tmp_path: Path):

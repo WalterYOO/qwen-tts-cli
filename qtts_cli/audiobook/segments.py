@@ -185,6 +185,7 @@ def resolve_chapter_voice(
         backend_identity=spec.identity,
         require_clone_prompt=bool(getattr(spec, "require_clone_prompt", True)),
         speaker_policy=spec.speaker_policy() if hasattr(spec, "speaker_policy") else "strict",
+        allow_finetune=not bool(getattr(spec, "remote", False)),
     )
 
 

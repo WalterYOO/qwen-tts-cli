@@ -11,7 +11,7 @@ from .budget import DEFAULT_MAX_NEW_TOKENS, codec_rate, estimate_duration_s, est
 from .cache import AudioCache, cache_key
 from .capabilities import VoiceRef, parse_voice_ref, validate_capabilities
 from .catalog import ModelInfo, find_model, load_model, require_speaker, select
-from .errors import InputError, UsageError
+from .errors import CapabilityError, InputError, UsageError
 from .lexicon import (
     Lexicon,
     MapBlock,
@@ -200,6 +200,7 @@ def resolve_voice(
     backend_identity: Optional[str] = None,
     require_clone_prompt: bool = True,
     speaker_policy: str = "strict",
+    allow_finetune: bool = True,
 ) -> VoiceResolution:
     if speaker_policy not in ("strict", "canonical_or_passthrough"):
         raise UsageError(f"unknown speaker policy: {speaker_policy!r}")
@@ -248,6 +249,13 @@ def resolve_voice(
     meta = store.require(voice_ref.value)
     kind = str(meta.get("kind"))
     if kind == "finetune":
+        if not allow_finetune:
+            raise CapabilityError(
+                f"voice {voice_ref.value} is a local finetune checkpoint; the "
+                "current backend is remote and cannot load it. Serve that "
+                "checkpoint on the server and use builtin:<SPEAKER> instead",
+                details={"voice": voice_ref.value, "mode": "finetune"},
+            )
         if model_override is not None:
             raise InputError(
                 f"voice {voice_ref.value} is bound to its finetune checkpoint; --model cannot override it",
@@ -343,6 +351,7 @@ def resolve_voice(
         ref_text = source.get("ref_text")
         icl = str(source.get("mode") or "icl").lower() == "icl"
         prompt_sha = store.prompt_sha256(voice_ref.value)
+        ref_audio_sha = source.get("ref_audio_sha256")
         # Fail before loading Base weights if the frozen prompt is missing
         # (codex P0-9).  Backends that only need ref.wav (vllm-omni) opt out.
         if prompt_sha is None and require_clone_prompt:
@@ -357,6 +366,10 @@ def resolve_voice(
             "prompt_sha256": prompt_sha,
             "mode": "icl" if icl else "xvec",
         }
+        # ref.wav-only backends have no prompt hash; hash the reference audio
+        # so re-importing a voice with a new sample invalidates cached audio.
+        if prompt_sha is None and isinstance(ref_audio_sha, str) and ref_audio_sha:
+            identity["ref_audio_sha256"] = ref_audio_sha
         # ICL prompt items embed ref_text; editing it must invalidate cached
         # audio even when prompt.safetensors is unchanged.
         if icl:
@@ -371,7 +384,7 @@ def resolve_voice(
             ref_text=ref_text,
             icl=icl,
             prompt_sha256=prompt_sha,
-            ref_audio_sha256=source.get("ref_audio_sha256"),
+            ref_audio_sha256=ref_audio_sha,
             identity=identity,
         )
     if kind == "design":
@@ -593,6 +606,7 @@ def build_plan(
     backend_identity: Optional[str] = None,
     require_clone_prompt: bool = True,
     speaker_policy: str = "strict",
+    allow_finetune: bool = True,
 ) -> GenerationPlan:
     if max_new_tokens <= 0:
         raise InputError("--max-new-tokens must be a positive integer")
@@ -608,6 +622,7 @@ def build_plan(
         backend_identity=backend_identity,
         require_clone_prompt=require_clone_prompt,
         speaker_policy=speaker_policy,
+        allow_finetune=allow_finetune,
     )
 
     effective_instruct = instruct

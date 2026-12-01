@@ -8,7 +8,10 @@ from pathlib import Path
 import pytest
 
 from qtts_cli.cache import AudioCache, cache_key
+from qtts_cli.capabilities import parse_voice_ref
+from qtts_cli.catalog import ModelInfo
 from qtts_cli.errors import InputError
+from qtts_cli.plan import resolve_voice
 from qtts_cli.voice_store import VoiceStore, utc_now, validate_name
 
 ISO_Z = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
@@ -65,6 +68,35 @@ def test_voice_store_has_no_prompt_by_default(tmp_path: Path):
     store = VoiceStore(tmp_path)
     store.create(**_meta())
     assert store.prompt_sha256("alice") is None
+
+
+def test_clone_identity_hashes_ref_audio_without_prompt(tmp_path: Path):
+    base_model = ModelInfo(
+        path=tmp_path / "base",
+        name="base-model",
+        model_type="qwen3_tts",
+        tts_model_type="base",
+        size="1b7",
+        kind="clone",
+    )
+
+    def resolve(ref_sha: str):
+        store = VoiceStore(tmp_path / ref_sha)
+        store.create(
+            **_meta(source={"type": "clone", "ref_audio_sha256": ref_sha, "mode": "xvec"})
+        )
+        return resolve_voice(
+            [base_model],
+            store,
+            parse_voice_ref("voice:alice"),
+            require_clone_prompt=False,
+        )
+
+    first = resolve("a" * 64)
+    second = resolve("b" * 64)
+    assert first.identity["prompt_sha256"] is None
+    assert first.identity["ref_audio_sha256"] == "a" * 64
+    assert first.identity != second.identity
 
 
 def test_utc_now_format():

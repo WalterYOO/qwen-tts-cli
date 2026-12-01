@@ -578,7 +578,7 @@ qtts say [TEXT | - | --file FILE | --script FILE | --stdin --jsonl]
   [--max-new-tokens N]
   [--pause-ms N]
   [--model MODEL]
-  [--backend transformers|dashscope|vllm-omni|PLUGIN] [--backend-model ID]
+  [--backend transformers|dashscope|vllm-omni|openai|PLUGIN] [--backend-model ID]
   [--takes N --select cer,speaker-sim,lufs] [--asr-model PATH|ID]
   [--qc] [--reference-voice NAME]
   [--max-clipping-ratio N] [--target-lufs N --lufs-tolerance N]
@@ -637,7 +637,7 @@ qtts design prune RUN_DIR --keep N [--dry-run | --yes] [--json]
 ```text
 qtts script lint FILE [--model MODEL] [--lexicon FILE.json]
 qtts script compile FILE -o PLAN.json [--model MODEL] [--lexicon FILE.json]
-  [--backend transformers|dashscope|vllm-omni|PLUGIN] [--backend-model ID]
+  [--backend transformers|dashscope|vllm-omni|openai|PLUGIN] [--backend-model ID]
 ```
 
 - 脚本 schema：`schema_version: 1`；`defaults` 支持 `voice/language/format/seed/max_new_tokens/pause_ms/instruct`；`segments[]` 支持 `id/text/role/voice/language/instruct/pause_after_ms/seed/max_new_tokens`。
@@ -838,7 +838,7 @@ qtts finetune eval --project FILE
 ### `qtts serve`
 
 ```text
-qtts serve [--backend transformers|dashscope|vllm-omni|PLUGIN]
+qtts serve [--backend transformers|dashscope|vllm-omni|openai|PLUGIN]
   [--backend-model ID] [--model NAME]
   [--api native|openai|both]
   [--host 127.0.0.1] [--port 8000] [--allowed-host HOST ...]
@@ -1036,13 +1036,16 @@ qtts completion --uninstall
 | `transformers`（默认） | 不接受 | builtin / clone / design、instruct、全部 sampling | 本地 `qwen-tts` |
 | `dashscope` | 远程 model id，默认 `qwen3-tts-flash-realtime` | 仅 `builtin:`；不转发 instruct；无 sampling | `dashscope>=2.0.1` |
 | `vllm-omni` | 不接受（用 `--model` 选本地模型） | builtin / clone / design；clone 只需 `ref.wav` | Linux + GPU 的 `vllm-omni`，离线 batch |
+| `openai` | 服务端 model id（可省略） | builtin / clone / design；`max_new_tokens`；`serve` 可并发 | 任意 OpenAI-compatible TTS 服务（如 `vllm-omni serve`） |
 | 插件 | 插件自定义 | 由插件 `capabilities()` 声明 | 插件自行管理 |
 
 - `--model` 与 `--backend-model` 互斥；`transformers`/`vllm-omni` 拒绝 `--backend-model`，`dashscope` 与插件拒绝 `--model`，违反退出 2。`Config` 也支持文件级 `backend`/`backend_model`，CLI 显式值优先。
 - `dashscope` 读取 `DASHSCOPE_API_KEY`、可选的 `DASHSCOPE_WORKSPACE` 与 `DASHSCOPE_REGION`（默认 `cn-beijing`）。key 永不出现在 identity/报告；`--dry-run` 不要求 key 并输出 `backend.configured=false`，真实生成缺 key 退出 3，与 `--offline` 同用退出 2。`voice:`/`design:`/`--instruct` 在创建 client 前退出 4。`--takes`、`--qc --reference-voice` 与 `--select speaker-sim` 需要本地 `transformers` 后端，否则退出 2。
 - `vllm-omni` clone 从 `voice.json` 的 `source.ref_audio` 读取参考音频；路径 resolve 后必须仍在音色目录内，缺失/越界退出 4。ICL 模式还要求非空 `ref_text`。模块导入、`--dry-run` 与 `plugins list` 都不会 import `dashscope`/`vllm_omni`/`torch`/`qwen_tts`。
+- `openai` 走 HTTP `POST $QTTS_OPENAI_BASE_URL/audio/speech`（base URL 必须是 http(s) 且含 `/v1`，如 `http://127.0.0.1:8001/v1`），不 import 任何 SDK。`QTTS_OPENAI_MODEL` 或 `--backend-model` 指定服务端 model id（省略则不发 `model` 字段）；`QTTS_OPENAI_API_KEY` 可选，发 `Authorization: Bearer`；`QTTS_OPENAI_TIMEOUT` 默认 120 秒。builtin 映射 `task_type=CustomVoice` + `voice` + `instructions`；design 映射 `VoiceDesign`；clone 映射 `Base`，参考音频默认以 `data:` base64 发送，设 `QTTS_OPENAI_REF_AUDIO=file` 可改发 `file:` URI（服务端需允许本地媒体路径）。该后端声明 `remote=True`，`qtts serve` 会按 `--max-concurrency` 起多个 worker，并发由服务端调度；带字幕的任务仍因本地 aligner 串行。`--offline` 退出 2，真实生成缺少 base URL 退出 3。
+- `openai` 的三种模式总是出现在模型列表里，实际能否使用由服务端加载的 checkpoint 决定（CustomVoice→builtin、Base→clone、VoiceDesign→design）；模式不匹配时由服务端返回错误，`--dry-run` 不会探测。远程后端不能使用本地 finetune 音色：`voice:<finetune>` 直接退出 4，应在服务端加载该 checkpoint 后改用 `builtin:<SPEAKER>`。缓存 identity 由 base URL、model id 和可选的 `QTTS_OPENAI_CACHE_TAG` 组成；同一 URL 换 checkpoint 时请改 tag（或清缓存），否则可能命中旧音频。`--seed` 不随请求发送，采样由服务端控制。
 - 本地 aligner、speaker-similarity QC 与 takes 始终使用 `--model-dir` 扫描到的本地模型，与 TTS 后端无关。远程后端的 payload/recipe 中 `device="remote"`、`dtype=null`。
-- `batch --resume` 会先读取已有 `plan.json`；`backend_identity` 与本次不同（旧 plan 无该字段视为 `transformers`）时在 `mkdir`/写文件前退出 2。
+- `batch --resume` 会先读取已有 `plan.json`，未显式给出 `--backend-model` 时沿用 plan 中的值；`backend_identity` 与本次不同（旧 plan 无该字段视为 `transformers`）时在 `mkdir`/写文件前退出 2。`batch run --offline` 配远程后端会在调度前直接退出 2。
 
 ### 插件
 

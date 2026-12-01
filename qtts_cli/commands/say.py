@@ -352,6 +352,7 @@ def run(
             backend_identity=spec.identity,
             require_clone_prompt=spec.require_clone_prompt,
             speaker_policy=spec.speaker_policy(),
+            allow_finetune=not spec.remote,
         )
 
     if design_info is not None:

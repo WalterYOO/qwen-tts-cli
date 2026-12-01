@@ -67,7 +67,8 @@ def _add_backend_flags(parser: argparse.ArgumentParser) -> None:
         "--backend",
         default=None,
         help=(
-            "TTS backend: transformers (default), dashscope, vllm-omni, or an "
+            "TTS backend: transformers (default), dashscope, vllm-omni, "
+            "openai (OpenAI-compatible server such as vllm-omni serve), or an "
             "installed plugin name (entry point group qtts.backends)"
         ),
     )

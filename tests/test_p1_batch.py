@@ -608,3 +608,82 @@ def test_plan_rejects_unknown_suffix(capsys, tmp_path: Path, model_dir: Path) ->
         str(out_dir),
     ) == 4
     assert "use .wav/.flac/.mp3/.opus/.aac/.pcm" in capsys.readouterr().err
+
+
+def _wav_response(samples: int = 240) -> bytes:
+    import io
+
+    import soundfile
+
+    buffer = io.BytesIO()
+    soundfile.write(
+        buffer, np.zeros((samples, 1), dtype=np.float32), 24000, format="WAV"
+    )
+    return buffer.getvalue()
+
+
+def test_batch_resume_reuses_backend_model_from_plan(
+    monkeypatch, tmp_path: Path, model_dir: Path
+):
+    from qtts_cli.backends import openai_compat as oc
+
+    monkeypatch.setenv("QTTS_OPENAI_BASE_URL", "http://127.0.0.1:8001/v1")
+    monkeypatch.delenv("QTTS_OPENAI_MODEL", raising=False)
+    manifest = _manifest(tmp_path, _rows(1))
+    out_dir = tmp_path / "out"
+    assert _run(
+        tmp_path,
+        model_dir,
+        "batch",
+        "plan",
+        str(manifest),
+        "--out-dir",
+        str(out_dir),
+        "--backend",
+        "openai",
+        "--backend-model",
+        "srv-model",
+    ) == 0
+
+    calls: list[dict] = []
+
+    def fake_post(url, payload, key, timeout):
+        calls.append(payload)
+        return _wav_response()
+
+    monkeypatch.setattr(oc, "_post", fake_post)
+    assert _run(
+        tmp_path,
+        model_dir,
+        "batch",
+        "run",
+        str(manifest),
+        "--out-dir",
+        str(out_dir),
+        "--backend",
+        "openai",
+        "--resume",
+    ) == 0
+    assert calls
+    assert calls[0]["model"] == "srv-model"
+
+
+def test_batch_run_offline_remote_backend_exits_2_before_jobs(
+    capsys, monkeypatch, tmp_path: Path, model_dir: Path
+):
+    monkeypatch.setenv("QTTS_OPENAI_BASE_URL", "http://127.0.0.1:8001/v1")
+    out_dir = tmp_path / "out"
+    assert _run(
+        tmp_path,
+        model_dir,
+        "batch",
+        "run",
+        str(_manifest(tmp_path, _rows(1))),
+        "--out-dir",
+        str(out_dir),
+        "--backend",
+        "openai",
+        "--offline",
+    ) == 2
+    assert not out_dir.exists()
+    assert "offline" in capsys.readouterr().err

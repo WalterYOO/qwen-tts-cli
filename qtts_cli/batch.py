@@ -320,6 +320,9 @@ def prepare_jobs(
                     if backend_spec is not None
                     else "strict"
                 ),
+                allow_finetune=not (
+                    backend_spec is not None and backend_spec.remote
+                ),
             )
             if backend_spec is not None:
                 from .backends.registry import run_preflight
@@ -636,36 +639,47 @@ def run_batch(
     out_root = Path(out_dir).expanduser()
     from .backends.registry import resolve_backend
 
+    # Read the previous plan before resolving the backend: a resume may omit
+    # --backend-model, and the plan already records which model it used.
+    previous_plan_path = out_root / "plan.json"
+    previous_plan: Any = None
+    if out_root.is_dir() and previous_plan_path.is_file():
+        try:
+            previous_plan = read_json(previous_plan_path)
+        except (OSError, ValueError):
+            previous_plan = None
+
+    effective_backend_model = backend_model or getattr(cfg, "backend_model", None)
+    if resume and not effective_backend_model and isinstance(previous_plan, dict):
+        planned_model = previous_plan.get("backend_model")
+        if isinstance(planned_model, str) and planned_model.strip():
+            effective_backend_model = planned_model
+
     backend_args = SimpleNamespace(
         backend=backend,
-        backend_model=backend_model,
+        backend_model=effective_backend_model,
         model=model_override,
         dry_run=False,
     )
     spec = resolve_backend(backend, cfg, backend_args)
-    effective_backend_model = backend_model or getattr(cfg, "backend_model", None)
+    if getattr(cfg, "offline", False) and spec.remote:
+        raise UsageError(
+            f"backend {spec.name} cannot be used with --offline",
+            details={"backend": spec.name},
+        )
     # A resume must not silently mix backends: check the existing plan before
     # any mkdir/write so a mismatch leaves the directory byte-identical.
-    if out_root.is_dir():
-        previous_plan_path = out_root / "plan.json"
-        if previous_plan_path.is_file():
-            try:
-                previous_plan = read_json(previous_plan_path)
-            except (OSError, ValueError):
-                previous_plan = None
-            if isinstance(previous_plan, dict):
-                previous_identity = (
-                    previous_plan.get("backend_identity") or "transformers"
-                )
-                if previous_identity != spec.identity:
-                    raise UsageError(
-                        f"batch plan at {previous_plan_path} was created for backend "
-                        f"{previous_identity!r}, but this run uses {spec.identity!r}",
-                        details={
-                            "plan_backend": previous_identity,
-                            "backend": spec.identity,
-                        },
-                    )
+    if isinstance(previous_plan, dict):
+        previous_identity = previous_plan.get("backend_identity") or "transformers"
+        if previous_identity != spec.identity:
+            raise UsageError(
+                f"batch plan at {previous_plan_path} was created for backend "
+                f"{previous_identity!r}, but this run uses {spec.identity!r}",
+                details={
+                    "plan_backend": previous_identity,
+                    "backend": spec.identity,
+                },
+            )
     # `batch plan` is metadata-only, but `batch run` must fail before any
     # scheduling/write when the remote backend has no credentials.
     if spec.configured is not None and not spec.configured():

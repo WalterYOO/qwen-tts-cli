@@ -435,6 +435,9 @@ def compile_script(
                 backend_identity=backend_identity,
                 require_clone_prompt=require_clone_prompt,
                 speaker_policy=speaker_policy,
+                allow_finetune=not (
+                    backend_spec is not None and backend_spec.remote
+                ),
             )
             natural_models.add(natural.model.model_id)
             if model_override and len(natural_models) > 1:
@@ -452,6 +455,9 @@ def compile_script(
                     backend_identity=backend_identity,
                     require_clone_prompt=require_clone_prompt,
                     speaker_policy=speaker_policy,
+                    allow_finetune=not (
+                        backend_spec is not None and backend_spec.remote
+                    ),
                 )
                 if model_override
                 else natural

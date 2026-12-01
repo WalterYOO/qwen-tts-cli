@@ -267,7 +267,15 @@ def run(
     else:
         factory_fn = runner_factory
 
-    secrets = [value for value in (token, os.environ.get("DASHSCOPE_API_KEY")) if value]
+    secrets = [
+        value
+        for value in (
+            token,
+            os.environ.get("DASHSCOPE_API_KEY"),
+            os.environ.get("QTTS_OPENAI_API_KEY"),
+        )
+        if value
+    ]
     host_dirs = [
         cfg.data_dir,
         cfg.cache_dir,

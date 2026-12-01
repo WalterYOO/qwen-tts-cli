@@ -100,6 +100,30 @@ def test_dry_run_json_reports_metadata_without_runtime_imports(model_dir: Path, 
     assert _imports(result.stderr) == []
 
 
+def test_dry_run_openai_backend_uses_max_concurrency(tmp_path: Path):
+    result = _main(
+        [
+            "serve",
+            "--dry-run",
+            "--json",
+            "--backend",
+            "openai",
+            "--max-concurrency",
+            "4",
+            "--data-dir",
+            str(tmp_path / "data"),
+        ],
+        env_extra={"QTTS_OPENAI_BASE_URL": "http://127.0.0.1:8001/v1"},
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["backend"]["name"] == "openai"
+    assert payload["backend"]["remote"] is True
+    assert payload["backend"]["configured"] is True
+    assert payload["effective_max_concurrency"] == 4
+    assert _imports(result.stderr) == []
+
+
 def test_dry_run_human_output(model_dir: Path, tmp_path: Path):
     result = _main(
         [
