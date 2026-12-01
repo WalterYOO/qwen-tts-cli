@@ -426,7 +426,7 @@ def compile_script(
             if backend_spec is not None:
                 from .backends.registry import preflight_voice_ref
 
-                preflight_voice_ref(voice_ref, backend_spec)
+                preflight_voice_ref(voice_ref, backend_spec, store)
             parsed = parse_voice_ref(voice_ref)
             natural = resolve_voice(
                 model_list,

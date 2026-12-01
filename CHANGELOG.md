@@ -5,6 +5,26 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- **内置 `sglang` 后端**：`say`/`script compile`/`batch`/`serve`/`audiobook`/`dub` 新增 `--backend sglang`，通过 `sglang-omni` 的 OpenAI 兼容 `POST /v1/audio/speech` 合成。`--backend-model` 选择一个服务端 checkpoint（`Qwen3-TTS-12Hz-{0.6B,1.7B}-CustomVoice`、`{0.6B,1.7B}-Base`、`1.7B-VoiceDesign`），每个 checkpoint 只暴露一种模式（builtin/clone/design）。clone 支持 xvec 与 ICL（后者要求 `ref_text`），参考音频以 base64 data URL 发送且上限 10 MiB；1.7B CustomVoice 与 VoiceDesign 支持 `--instruct`。采样仅转发 `temperature`/`top_p`/`top_k`/`repetition_penalty`/`max_new_tokens`。HTTP 由标准库 `urllib` 实现，不引入第三方依赖；模块导入、`--dry-run` 与 `plugins list` 不联网也不导入任何 TTS 运行时。配置：`SGLANG_BASE_URL`（默认 `http://localhost:8000`）、`SGLANG_TIMEOUT`（默认 600s）、可选 `SGLANG_API_KEY`（Bearer）。错误映射：400/422/413→4，401/403/404/407/408/429/5xx/连接失败→3，`--offline`→2。
+- `qtts serve`、shell 补全与“未知后端”提示均列出 `sglang`。
+
+### Changed
+
+- **`voice:<name>` 预检按存储类型分类（B1）**：`preflight_voice_ref()` 现在读取 `voice.json.kind`，把 stored design 映射为 `design:`、stored finetune 映射为 `builtin`（本地后端）或在远端后端直接以退出 4 拒绝，并附带该后端的 finetune 提示（例如 Base 服务器提示改用 clone/CustomVoice，而不是给出错误的 `builtin:<speaker>` 建议）。`say`/`script compile`/`batch`/`audiobook`/`dub` 的所有调用点都传入 store。
+- `audiobook build` 与 `dub build` 在解析后端后立即拒绝“远程后端 + `--offline`”（退出 2），与 `say`/`serve` 一致，不再等到后续阶段。
+- **dub/audiobook `--dry-run` 执行 sglang voice preflight**：两者的 dry-run 只持有已解析的 `VoiceResolution`、不构建 `GenerationPlan`；新增 `spec.preflight_resolved` 与 `preflight_resolved_voices()`，`sglang` 在 dry-run 阶段就检查参考音频存在/≤10 MiB 与 ICL `ref_text`。其他后端的 dry-run 行为不变。
+- **`X-Finish-Reason: length` 用户可见 warning**：`say` 在 `warnings`（`--json` 与人类可读摘要）中提示音频可能被截断、必要时提高 `--max-new-tokens`；JSON schema 不变。
+
+### Fixed
+
+- **无 frozen prompt 的 clone 缓存身份（B2）**：只依赖 `ref.wav` 的后端（`sglang`/`vllm-omni`）在 `prompt_sha256 is None` 时把 `source.ref_audio_sha256` 纳入 voice identity，从而进入 `cache_key()` 与 batch `job_key`。替换参考音频会使旧缓存失效；带 `prompt.safetensors` 的音色行为不变。
+- **sglang clone 参考音频完整性**：请求前重算实际 `ref.wav` 的 sha256，与 `voice.json.source.ref_audio_sha256` 不一致时退出 4，并提示重跑 `qtts voice add ... --force`，避免手工替换文件后仍以旧身份复用缓存（旧 profile 无该字段时跳过校验）。
+- **sglang 错误响应体与参考音频 MIME**：错误体最多读取 64 KiB（与成功路径的上限语义一致），不再无界读取；参考音频 MIME 改为按文件头 magic（RIFF/WAVE、FLAC、OggS、ID3/MPEG）判断，soundfile 不可用或读取失败时也不会把 FLAC/OGG/MP3 误标为 `audio/wav`。
+
 ## [0.4.3] - 2026-11-26
 
 ### Added

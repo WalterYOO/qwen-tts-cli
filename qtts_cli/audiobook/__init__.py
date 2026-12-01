@@ -409,9 +409,11 @@ def run(cfg, args, *, runner: Any = None) -> dict[str, Any]:
     if settings.fmt in LOSSY:
         encode.require_ffmpeg(settings.fmt)
 
-    from ..backends.registry import resolve_backend
+    from ..backends.registry import preflight_voice_ref, resolve_backend
 
     spec = resolve_backend(getattr(args, "backend", None), cfg, args)
+    if spec.remote and cfg.offline:
+        raise UsageError("--offline cannot be used with a remote backend")
     models = load_models(cfg, spec)
     store = VoiceStore(cfg.data_dir)
 
@@ -421,6 +423,9 @@ def run(cfg, args, *, runner: Any = None) -> dict[str, Any]:
         ref = _chapter_voice(chapter, settings)
         cached = resolutions.get((ref, settings.model or ""))
         if cached is None:
+            # Match say/script/batch/dub: classify voice:<name> from the store
+            # before resolve_chapter_voice() selects a model.
+            preflight_voice_ref(ref, spec, store)
             cached = resolve_chapter_voice(
                 models=models,
                 store=store,
@@ -431,6 +436,13 @@ def run(cfg, args, *, runner: Any = None) -> dict[str, Any]:
             resolutions[(ref, settings.model or "")] = cached
         voices[chapter.index] = cached
         warnings.extend(cached.warnings)
+
+    if settings.dry_run:
+        # No GenerationPlan exists yet; let backends that can validate a lone
+        # resolved voice catch missing/oversized refs before reporting success.
+        from ..backends.registry import preflight_resolved_voices
+
+        preflight_resolved_voices(voices.values(), cfg, args, spec)
 
     runner_obj = runner if runner is not None else None
     cancel_event = threading.Event()

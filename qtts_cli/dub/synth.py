@@ -43,7 +43,7 @@ def resolve_voice_ref(
     model_override: Optional[str],
 ) -> Any:
     """Preflight then resolve exactly as audiobook does (syntax errors are 4)."""
-    preflight_voice_ref(ref, spec)
+    preflight_voice_ref(ref, spec, store)
     return resolve_chapter_voice(
         models=models,
         store=store,

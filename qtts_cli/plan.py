@@ -367,7 +367,8 @@ def resolve_voice(
             "mode": "icl" if icl else "xvec",
         }
         # ref.wav-only backends have no prompt hash; hash the reference audio
-        # so re-importing a voice with a new sample invalidates cached audio.
+        # so re-importing a voice with a new sample invalidates cached audio
+        # (and matches batch's job_key, which uses to_dict()).
         if prompt_sha is None and isinstance(ref_audio_sha, str) and ref_audio_sha:
             identity["ref_audio_sha256"] = ref_audio_sha
         # ICL prompt items embed ref_text; editing it must invalidate cached

@@ -87,6 +87,9 @@ class BackendSpec:
     require_clone_prompt: bool = True
     preflight_voice_ref: Optional[Callable[[str], None]] = None
     preflight: Optional[Callable[..., None]] = None
+    # Audiobook/dub dry-run only hold resolved voices, not a GenerationPlan.
+    # Backends whose preflight can work from a single voice opt in here.
+    preflight_resolved: bool = False
     # Extras used by dry-run reporting; not part of the frozen protocol.
     runtime_module: Optional[str] = None
     configured: Optional[Callable[[], bool]] = None

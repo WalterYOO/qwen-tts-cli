@@ -245,9 +245,10 @@ def resolve_backend_plugin(
             for record in records
             if record.kind == "backend" and record.usable
         )
+        builtins = ", ".join(_builtin_backend_names())
         raise UsageError(
-            f"unknown backend {name!r}; built-ins are transformers, dashscope, "
-            f"vllm-omni; installed plugins: {', '.join(usable) or 'none'}",
+            f"unknown backend {name!r}; built-ins are {builtins}; "
+            f"installed plugins: {', '.join(usable) or 'none'}",
             details={"backend": name, "plugins": usable},
         )
     usable = [record for record in matches if record.usable]

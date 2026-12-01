@@ -68,14 +68,19 @@ def _add_backend_flags(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "TTS backend: transformers (default), dashscope, vllm-omni, "
-            "openai (OpenAI-compatible server such as vllm-omni serve), or an "
-            "installed plugin name (entry point group qtts.backends)"
+            "openai (OpenAI-compatible server such as vllm-omni serve), "
+            "sglang, or an installed plugin name (entry point group "
+            "qtts.backends)"
         ),
     )
     parser.add_argument(
         "--backend-model",
         default=None,
-        help="remote/plugin model id (not valid for transformers or vllm-omni)",
+        help=(
+            "remote/plugin model id (not valid for transformers or "
+            "vllm-omni); sglang: Qwen3-TTS checkpoint id, e.g. "
+            "Qwen/Qwen3-TTS-12Hz-1.7B-Base, which selects the mode"
+        ),
     )
 
 
