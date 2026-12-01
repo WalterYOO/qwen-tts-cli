@@ -1,6 +1,8 @@
 """SGLang-Omni OpenAI-compatible TTS backend (built-in).
 
-Qwen3-TTS is served by ``sglang-omni``'s ``POST /v1/audio/speech``.  This
+Qwen3-TTS is served by ``sglang-omni``'s ``POST /v1/audio/speech``.
+``SGLANG_BASE_URL`` points at the API root and includes ``/v1`` (the same
+convention as ``QTTS_OPENAI_BASE_URL``).  This
 module never imports ``sglang`` / ``sglang_omni``: the transport is the
 standard library's ``urllib``, and ``soundfile`` is imported lazily inside the
 WAV decoder.  Importing this module, resolving the backend and ``--dry-run``
@@ -43,7 +45,7 @@ from .base import BackendCapabilities
 logger = logging.getLogger(__name__)
 
 NAME = "sglang"
-DEFAULT_BASE_URL = "http://localhost:8000"
+DEFAULT_BASE_URL = "http://localhost:8000/v1"
 DEFAULT_TIMEOUT_S = 600.0
 DEFAULT_MODEL_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
 MAX_REFERENCE_AUDIO_BYTES = 10 * 1024 * 1024
@@ -191,7 +193,19 @@ def normalize_base_url(raw: Optional[str]) -> str:
     scheme = parsed.scheme.lower()
     netloc = parsed.netloc.lower()
     path = parsed.path.rstrip("/")
+    if not path.endswith("/v1"):
+        raise UsageError(
+            "SGLANG_BASE_URL must include the /v1 prefix, e.g. "
+            "http://127.0.0.1:8000/v1",
+            details={"variable": "SGLANG_BASE_URL"},
+        )
     return urllib.parse.urlunsplit((scheme, netloc, path, "", ""))
+
+
+def _server_root(base_url: str) -> str:
+    """Return scheme://host[:port], where ``/health`` lives."""
+    parsed = urllib.parse.urlsplit(base_url)
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
 
 
 def timeout_s() -> float:
@@ -459,7 +473,7 @@ def _read_capped(response: Any) -> bytes:
     return b"".join(chunks)
 
 
-def _http_error(exc: urllib.error.HTTPError) -> QttsError:
+def _http_error(exc: urllib.error.HTTPError, base_url: str) -> QttsError:
     status = int(exc.code)
     try:
         raw = exc.read(MAX_ERROR_BODY_BYTES)
@@ -488,7 +502,8 @@ def _http_error(exc: urllib.error.HTTPError) -> QttsError:
         )
     if status == 404:
         return ModelError(
-            prefix + "; check SGLANG_BASE_URL and that /v1/audio/speech exists",
+            prefix + f"; check SGLANG_BASE_URL and that "
+            f"{base_url}/audio/speech exists",
             details=details,
         )
     if status == 407:
@@ -718,7 +733,7 @@ class SglangBackend:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         request = urllib.request.Request(
-            f"{self.base_url}/v1/audio/speech",
+            f"{self.base_url}/audio/speech",
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
             headers=headers,
             method="POST",
@@ -733,12 +748,12 @@ class SglangBackend:
                     response.headers.get("X-Sample-Rate")
                 )
         except urllib.error.HTTPError as exc:
-            raise _http_error(exc) from exc
+            raise _http_error(exc, self.base_url) from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             reason = getattr(exc, "reason", exc)
             raise ModelError(
                 f"sglang request failed: {reason}; check the server is "
-                f"reachable at {self.base_url}/health",
+                f"reachable at {_server_root(self.base_url)}/health",
                 details={"backend": NAME, "timeout_s": self.timeout},
             ) from exc
         elapsed_ms = (time.perf_counter() - started) * 1000.0

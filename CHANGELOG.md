@@ -9,7 +9,7 @@
 
 ### Added
 
-- **内置 `sglang` 后端**：`say`/`script compile`/`batch`/`serve`/`audiobook`/`dub` 新增 `--backend sglang`，通过 `sglang-omni` 的 OpenAI 兼容 `POST /v1/audio/speech` 合成。`--backend-model` 选择一个服务端 checkpoint（`Qwen3-TTS-12Hz-{0.6B,1.7B}-CustomVoice`、`{0.6B,1.7B}-Base`、`1.7B-VoiceDesign`），每个 checkpoint 只暴露一种模式（builtin/clone/design）。clone 支持 xvec 与 ICL（后者要求 `ref_text`），参考音频以 base64 data URL 发送且上限 10 MiB；1.7B CustomVoice 与 VoiceDesign 支持 `--instruct`。采样仅转发 `temperature`/`top_p`/`top_k`/`repetition_penalty`/`max_new_tokens`。HTTP 由标准库 `urllib` 实现，不引入第三方依赖；模块导入、`--dry-run` 与 `plugins list` 不联网也不导入任何 TTS 运行时。配置：`SGLANG_BASE_URL`（默认 `http://localhost:8000`）、`SGLANG_TIMEOUT`（默认 600s）、可选 `SGLANG_API_KEY`（Bearer）。错误映射：400/422/413→4，401/403/404/407/408/429/5xx/连接失败→3，`--offline`→2。
+- **内置 `sglang` 后端**：`say`/`script compile`/`batch`/`serve`/`audiobook`/`dub` 新增 `--backend sglang`，通过 `sglang-omni` 的 OpenAI 兼容 `POST /v1/audio/speech` 合成。`--backend-model` 选择一个服务端 checkpoint（`Qwen3-TTS-12Hz-{0.6B,1.7B}-CustomVoice`、`{0.6B,1.7B}-Base`、`1.7B-VoiceDesign`），每个 checkpoint 只暴露一种模式（builtin/clone/design）。clone 支持 xvec 与 ICL（后者要求 `ref_text`），参考音频以 base64 data URL 发送且上限 10 MiB；1.7B CustomVoice 与 VoiceDesign 支持 `--instruct`。采样仅转发 `temperature`/`top_p`/`top_k`/`repetition_penalty`/`max_new_tokens`。HTTP 由标准库 `urllib` 实现，不引入第三方依赖；模块导入、`--dry-run` 与 `plugins list` 不联网也不导入任何 TTS 运行时。配置：`SGLANG_BASE_URL`（默认 `http://localhost:8000/v1`，与 `QTTS_OPENAI_BASE_URL` 一致须带 `/v1`）、`SGLANG_TIMEOUT`（默认 600s）、可选 `SGLANG_API_KEY`（Bearer）。错误映射：400/422/413→4，401/403/404/407/408/429/5xx/连接失败→3，`--offline`→2。
 - `qtts serve`、shell 补全与“未知后端”提示均列出 `sglang`。
 
 ### Changed

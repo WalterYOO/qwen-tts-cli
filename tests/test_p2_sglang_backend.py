@@ -100,7 +100,7 @@ class _FakeHTTP:
 def _backend(
     model_id="Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
     *,
-    base_url="http://localhost:8000",
+    base_url="http://localhost:8000/v1",
     api_key=None,
     timeout=10.0,
 ):
@@ -273,10 +273,10 @@ def test_backend_identity_distinguishes_url_and_model():
 @pytest.mark.parametrize(
     "raw,expected",
     [
-        (None, "http://localhost:8000"),
-        (" HTTP://LOCALHOST:8000/ ", "http://localhost:8000"),
-        ("https://gw.example.com/sglang/", "https://gw.example.com/sglang"),
-        ("http://[::1]:8000", "http://[::1]:8000"),
+        (None, "http://localhost:8000/v1"),
+        (" HTTP://LOCALHOST:8000/v1/ ", "http://localhost:8000/v1"),
+        ("https://gw.example.com/sglang/v1/", "https://gw.example.com/sglang/v1"),
+        ("http://[::1]:8000/v1", "http://[::1]:8000/v1"),
     ],
 )
 def test_normalize_base_url_valid(raw, expected):
@@ -290,6 +290,9 @@ def test_normalize_base_url_valid(raw, expected):
         "localhost:8000",
         "ftp://host:8000",
         "http://",
+        "http://host:8000",
+        "https://gw.example.com/sglang",
+        "http://host:8000/api/v2",
         "http://host:8000/path?x=1",
         "http://host:8000/path#frag",
         "http://user:pass@host:8000",
@@ -335,11 +338,11 @@ def _args(**kwargs):
 
 
 def test_resolve_backend_defaults_and_overrides(monkeypatch):
-    monkeypatch.setenv("SGLANG_BASE_URL", "http://sgl.test:8123/")
+    monkeypatch.setenv("SGLANG_BASE_URL", "http://sgl.test:8123/v1/")
     monkeypatch.delenv("SGLANG_TIMEOUT", raising=False)
     spec = resolve_backend("sglang", SimpleNamespace(), _args())
     assert spec.identity == (
-        "sglang:http://sgl.test:8123:Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+        "sglang:http://sgl.test:8123/v1:Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
     )
     assert spec.remote is True
     assert spec.capabilities.modes == frozenset({"builtin"})
@@ -395,13 +398,13 @@ print("clean")
 
 
 def test_snapshot_config_survives_later_env_changes(monkeypatch):
-    monkeypatch.setenv("SGLANG_BASE_URL", "http://old:8000")
+    monkeypatch.setenv("SGLANG_BASE_URL", "http://old:8000/v1")
     monkeypatch.setenv("SGLANG_TIMEOUT", "42")
     spec = resolve_backend("sglang", SimpleNamespace(), _args())
-    monkeypatch.setenv("SGLANG_BASE_URL", "http://other:9999")
+    monkeypatch.setenv("SGLANG_BASE_URL", "http://other:9999/v1")
     monkeypatch.setenv("SGLANG_TIMEOUT", "abc")
     backend = spec.create(SimpleNamespace(), spec.models[0])
-    assert backend.base_url == "http://old:8000"
+    assert backend.base_url == "http://old:8000/v1"
     assert backend.timeout == 42.0
     fake = _FakeHTTP()
     monkeypatch.setattr(sg, "_urlopen", fake)
@@ -630,6 +633,19 @@ def test_http_error_mapping(monkeypatch, status, cls, code):
     assert excinfo.value.code == code
 
 
+def test_404_hint_names_the_derived_speech_url(monkeypatch):
+    backend = _backend()
+    monkeypatch.setattr(
+        sg, "_urlopen", _FakeHTTP(error=_http_error(404, b'{"error":"nf"}'))
+    )
+    with pytest.raises(ModelError) as excinfo:
+        backend.generate(
+            text="hi", language="English", mode="builtin", speaker="Vivian"
+        )
+    assert "http://localhost:8000/v1/audio/speech" in excinfo.value.message
+    assert "/v1/v1/" not in excinfo.value.message
+
+
 def test_http_400_message_and_details(monkeypatch):
     body = json.dumps(
         {
@@ -715,7 +731,8 @@ def test_network_errors_are_model_errors(monkeypatch):
                 text="hi", language="English", mode="builtin", speaker="Vivian"
             )
         assert excinfo.value.code == 3
-        assert "/health" in excinfo.value.message
+        assert "http://localhost:8000/health" in excinfo.value.message
+        assert "/v1/health" not in excinfo.value.message
 
 
 def test_empty_and_invalid_audio(monkeypatch):

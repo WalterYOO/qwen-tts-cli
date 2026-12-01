@@ -195,6 +195,7 @@ def test_say_offline_with_sglang_is_exit_two(monkeypatch, tmp_path, capsys):
         "http://host:abc",
         "http://host:99999",
         "ftp://host:8000",
+        "http://host:8000",
         "http://host:8000?x=1",
         "",
     ],
@@ -392,7 +393,7 @@ def test_script_clone_with_instruct_is_exit_four_and_never_posts(
 def test_say_dry_run_reports_sglang_metadata(monkeypatch, tmp_path, capsys):
     calls = _FakeSglang()
     monkeypatch.setattr(sg, "_urlopen", calls)
-    monkeypatch.setenv("SGLANG_BASE_URL", "http://sgl.test:8123/")
+    monkeypatch.setenv("SGLANG_BASE_URL", "http://sgl.test:8123/v1/")
     rc = _run(
         monkeypatch,
         tmp_path,
@@ -411,7 +412,7 @@ def test_say_dry_run_reports_sglang_metadata(monkeypatch, tmp_path, capsys):
     assert payload["backend"]["name"] == "sglang"
     assert payload["backend"]["remote"] is True
     assert payload["backend"]["identity"] == (
-        f"sglang:http://sgl.test:8123:{CUSTOM_MODEL}"
+        f"sglang:http://sgl.test:8123/v1:{CUSTOM_MODEL}"
     )
     assert payload["backend"]["configured"] is True
     assert payload["device"] == "remote"
@@ -487,7 +488,7 @@ def test_say_builtin_end_to_end_writes_audio_and_recipe(
     assert body["response_format"] == "wav"
     recipe = json.loads(out.with_suffix(".recipe.json").read_text(encoding="utf-8"))
     assert recipe["backend"]["name"] == "sglang"
-    assert recipe["backend"]["identity"] == f"sglang:http://localhost:8000:{CUSTOM_MODEL}"
+    assert recipe["backend"]["identity"] == f"sglang:http://localhost:8000/v1:{CUSTOM_MODEL}"
     assert recipe["device"] == "remote"
 
 
@@ -686,7 +687,7 @@ def test_batch_plan_records_sglang_identity(monkeypatch, tmp_path, capsys):
     capsys.readouterr()
     plan = json.loads((run_dir / "plan.json").read_text(encoding="utf-8"))
     assert plan["backend"] == "sglang"
-    assert plan["backend_identity"] == f"sglang:http://localhost:8000:{CUSTOM_MODEL}"
+    assert plan["backend_identity"] == f"sglang:http://localhost:8000/v1:{CUSTOM_MODEL}"
     job = plan["jobs"][0]
     assert job["backend_identity"] == plan["backend_identity"]
     assert job["voice"] == "builtin:Vivian"
@@ -778,7 +779,7 @@ def test_batch_resume_rejects_sglang_identity_change(
     plan_before = (run_dir / "plan.json").read_bytes()
     status_before = (run_dir / "status.jsonl").read_bytes()
 
-    monkeypatch.setenv("SGLANG_BASE_URL", "http://other:9999")
+    monkeypatch.setenv("SGLANG_BASE_URL", "http://other:9999/v1")
     rc = _run(
         monkeypatch,
         tmp_path,
