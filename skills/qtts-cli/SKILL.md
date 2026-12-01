@@ -16,7 +16,7 @@ description: >-
 长音频对齐与 `--auto-ref-text` 也会用到 ASR。
 
 命令在项目根目录执行。若 `qtts` 不在 PATH，改用 `uv run qtts` 或 `.venv/bin/qtts`，
-选定一个并全程复用。本文按 0.4.3 编写，先 `qtts --version` 核对。
+选定一个并全程复用。本文按 0.4.4 编写，先 `qtts --version` 核对。
 
 ## 最小可用路径
 
@@ -38,7 +38,8 @@ qtts say "你好，世界。" --voice builtin:Vivian --out hello.wav --subtitle 
 ## 先读这三条
 
 1. **下载、外发与代码执行都由用户决定**：`models pull`、插件、`--backend dashscope`、
-   `finetune train`、`uv run` 可能下载、把文本发到远端或执行第三方代码。先说明，再等确认。
+   `--backend openai|sglang`、`finetune train`、`uv run` 可能下载、把文本/参考音频发到
+   远端或执行第三方代码。先说明，再等确认。
 2. **授权与删除不能代签**：`--i-have-rights`（clone add / import-btts）、`--force`、
    `--yes`、`voice rm`、`models prune`、覆盖已有输出，都必须由用户明确同意。
 3. **指标不是评委**：`check`/`qc`/`bench` 的门禁只决定是否放行；最终音色与 take
@@ -58,6 +59,9 @@ qtts say "你好，世界。" --voice builtin:Vivian --out hello.wav --subtitle 
 - `serve` 的 OpenAI 端点支持六种 `response_format` 与 `stream_format: audio|sse`
   （按句分段流式）；缺省仍是全量响应。
 - `--instruct` 只支持 1.7B CustomVoice / VoiceDesign；Base、0.6B 收到退出 4。
+- 远程后端：`openai` 连任意 OpenAI-compatible TTS，`sglang` 连 `sglang-omni`
+  的 Qwen3-TTS。两者 base URL 都写到 `/v1`；服务端 checkpoint 决定可用模式，
+  远程不能用本地 finetune profile、`--takes` 或 speaker-sim QC。
 - 一次生成的身份由音色 + seed + 采样 + 语言 + instruct + 模型 fingerprint 决定；
   recipe 记录这些，不要手改。
 

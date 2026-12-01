@@ -66,6 +66,8 @@
 |---|---|---|
 | `models pull` | 大体积下载、供应链 | 先说明来源/体积；`--revision` 固定；`--source hf|modelscope`；不要自动执行 |
 | `--backend dashscope` | 文本发往远端 | 需要 `DASHSCOPE_API_KEY`；先说明；`--offline` 与它冲突 |
+| `--backend openai` | 文本与参考音频发往远端 | 需要 `QTTS_OPENAI_BASE_URL`（含 `/v1`）；先说明；`--offline` 与它冲突 |
+| `--backend sglang` | 文本与参考音频发往远端 | 默认 `SGLANG_BASE_URL=http://localhost:8000/v1`；先说明；`--offline` 与它冲突 |
 | `plugins list` | `entry_point.load()` 执行插件模块顶层代码 | 只列已安装插件；不要安装来源不明的插件 |
 | `--backend PLUGIN` / `post --plugin` | 在 qtts 进程内运行插件 | 需要用户明确同意并知道插件来源 |
 | `finetune prepare/train` | 调用官方脚本子进程 | `--python`/`--finetuning-dir` 必须是用户信任的路径 |

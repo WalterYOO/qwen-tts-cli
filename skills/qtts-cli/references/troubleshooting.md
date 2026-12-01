@@ -41,6 +41,11 @@ qtts doctor --bench --json
 - ffmpeg 缺失：m4a/mp3/m4b/mux/atempo/bed 都需要；`say`/`serve` 的
   mp3/opus/aac 与流式 flac 也需要；`tools.ffmpeg=null`。
 - dashscope 缺 `DASHSCOPE_API_KEY`；`--offline` 与远程 backend 冲突。
+- `openai` 缺 `QTTS_OPENAI_BASE_URL`（退出 3）；401/403 查 `QTTS_OPENAI_API_KEY`；
+  404 多为 base URL 没写到 `/v1`（请求会落到 `/audio/speech`）。
+- `sglang` 的 `SGLANG_BASE_URL` 必须以 `/v1` 结尾（否则退出 2）；401/403 查
+  `SGLANG_API_KEY`；404 查 `<base>/audio/speech`；连接失败先 `curl <scheme>://<host>:<port>/health`
+  （`/health` 在服务根，不在 `/v1` 下）。voice 种类与 checkpoint 不匹配退出 4。
 - `qwen-tts` 与 `qwen-asr` 的 transformers pin 冲突是已知现象；实测 4.57.6
   可同时运行，`pip check` 报错不必修。
 

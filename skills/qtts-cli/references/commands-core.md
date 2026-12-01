@@ -26,7 +26,7 @@ qtts [--config FILE] [--data-dir DIR] [--model-dir DIR] [--cache-dir DIR]
 qtts say [TEXT | - | --file FILE | --script FILE | --stdin [--jsonl]]
   [--voice builtin:NAME | voice:NAME | design:DESCRIPTION]
   [--language auto|Chinese|English|...] [--instruct TEXT]
-  [--model MODEL] [--backend transformers|dashscope|vllm-omni|PLUGIN]
+  [--model MODEL] [--backend transformers|dashscope|vllm-omni|openai|sglang|PLUGIN]
   [--backend-model ID]
   [--out FILE | -] [--out-dir DIR] [--format wav|flac|mp3|opus|aac|pcm]
   [--subtitle srt,vtt,ass,json]
@@ -279,3 +279,38 @@ qtts project lock [--project FILE] [--out FILE]
   输出排序后的 JSON，不含时间戳；原子写入。`--out` 不得指向 `qtts.project.json`
   或输入；没有碰撞检查。
 - 需要字幕对齐但本机没有 aligner 时退出 3。
+
+## 远程后端（openai / sglang）
+
+```bash
+# 任意 OpenAI-compatible TTS（如 vllm-omni serve）
+QTTS_OPENAI_BASE_URL=http://127.0.0.1:8001/v1 QTTS_OPENAI_API_KEY=... \
+  qtts say TEXT --backend openai --backend-model MODEL \
+  --voice builtin:NAME --out x.wav --json
+
+# sglang-omni（Qwen3-TTS）
+SGLANG_BASE_URL=http://127.0.0.1:8000/v1 SGLANG_API_KEY=... \
+  qtts say TEXT --backend sglang \
+  --backend-model Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice \
+  --voice builtin:Vivian --out x.wav --json
+```
+
+- 两者都按 `<base>/audio/speech` 发请求，base URL 要写到 `/v1`。`openai` 的 base
+  必填（缺失在生成时退出 3，`--dry-run` 不要求）；`sglang` 默认
+  `http://localhost:8000/v1`，缺 `/v1` 直接退出 2。`SGLANG_TIMEOUT` 默认 600s，
+  `QTTS_OPENAI_TIMEOUT` 默认 120s；key 只走环境变量。
+- 远程后端不能用本地 finetune profile（`voice:<finetune>` 退出 4），也不能用
+  `--takes`、`--qc --reference-voice` 或 `--select speaker-sim`（需要本地模型）。
+  本地 aligner 仍按 `--model-dir` 使用，与 TTS 后端无关。
+- `openai`：三种 mode 总在模型列表里，实际由服务端加载的 checkpoint 决定；
+  模式不匹配由服务端报错，`--dry-run` 不探测。参考音频默认发 `data:` base64，
+  `QTTS_OPENAI_REF_AUDIO=file` 改发 `file:` URI（服务端须允许本地路径）。
+  `--seed` 不随请求发送。
+- `sglang`：`--backend-model` 必须是 `Qwen3-TTS-12Hz-{0.6B,1.7B}-{CustomVoice,Base}`
+  或 `Qwen3-TTS-12Hz-1.7B-VoiceDesign`，checkpoint 决定唯一模式（CustomVoice→builtin、
+  Base→clone、VoiceDesign→design）；voice 种类不匹配在请求前退出 4。
+  `--instruct` 仅 1.7B CustomVoice 与 VoiceDesign。
+- 远程 clone 的参考音频以 base64 data URL 随请求发送；`sglang` 上限 10 MiB，
+  且每次请求前重算 `ref.wav` 的 sha256，手工替换后需 `voice add --force`，
+  否则退出 4。替换参考音频会改变缓存身份（`source.ref_audio_sha256` 入 key）。
+- `--offline` 与任何远程后端冲突（退出 2）；`batch run --offline` 在调度前就拒绝。

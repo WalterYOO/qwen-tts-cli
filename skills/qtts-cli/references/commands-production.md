@@ -158,7 +158,7 @@ qtts bench --suite smoke|batch|longform
 ## serve
 
 ```bash
-qtts serve [--backend transformers|dashscope|vllm-omni|PLUGIN]
+qtts serve [--backend transformers|dashscope|vllm-omni|openai|sglang|PLUGIN]
   [--backend-model ID] [--model NAME]
   [--api native|openai|both]
   [--host 127.0.0.1] [--port 8000] [--allowed-host HOST ...]
@@ -168,7 +168,8 @@ qtts serve [--backend transformers|dashscope|vllm-omni|PLUGIN]
 ```
 
 - 默认 `127.0.0.1:8000`，`--port 0` 用临时端口；本地 backend 的
-  `effective_max_concurrency` 恒为 1。
+  `effective_max_concurrency` 恒为 1。远程 backend（`dashscope`/`openai`/`sglang`）
+  按 `--max-concurrency` 起多个 worker，并发由服务端调度；带字幕的任务仍串行。
 - 绑定非 loopback（含 `0.0.0.0`/`::`）必须给 token，否则绑定前退出 2；
   通配绑定还必须给 `--allowed-host`。没有 TLS。
 - token 用 `--token` 或 `QTTS_SERVE_TOKEN`；优先环境变量，避免 argv 泄漏。
