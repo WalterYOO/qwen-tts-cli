@@ -281,7 +281,7 @@ def run(
     if not structured:
         # Kind validation must win over model selection (exit 4, not 3), but
         # pure output-parameter errors above keep priority.
-        preflight_voice_ref(args.voice, spec)
+        preflight_voice_ref(args.voice, spec, store)
 
     if qc_reference_voice:
         # Profile and Base/runtime prechecks run after pure parameter/output

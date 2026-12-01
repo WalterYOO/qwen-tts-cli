@@ -48,7 +48,7 @@ _LANGUAGES = [
     "Sichuan Dialect",
 ]
 
-_BACKENDS = ["transformers", "dashscope", "vllm-omni"]
+_BACKENDS = ["transformers", "dashscope", "vllm-omni", "sglang"]
 
 _FILE_DESTS = {
     "archive",

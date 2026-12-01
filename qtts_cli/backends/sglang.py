@@ -1,0 +1,742 @@
+"""SGLang-Omni OpenAI-compatible TTS backend (built-in).
+
+Qwen3-TTS is served by ``sglang-omni``'s ``POST /v1/audio/speech``.  This
+module never imports ``sglang`` / ``sglang_omni``: the transport is the
+standard library's ``urllib``, and ``soundfile`` is imported lazily inside the
+WAV decoder.  Importing this module, resolving the backend and ``--dry-run``
+therefore stay runtime-free and network-free.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import logging
+import math
+import os
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+
+from .. import __version__
+from ..catalog import ModelInfo
+from ..errors import (
+    CapabilityError,
+    InputError,
+    ModelError,
+    QttsError,
+    UsageError,
+)
+from ..voice_store import VoiceStore
+from .base import BackendCapabilities
+
+logger = logging.getLogger(__name__)
+
+NAME = "sglang"
+DEFAULT_BASE_URL = "http://localhost:8000"
+DEFAULT_TIMEOUT_S = 600.0
+DEFAULT_MODEL_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+MAX_REFERENCE_AUDIO_BYTES = 10 * 1024 * 1024
+MAX_RESPONSE_BYTES = 512 * 1024 * 1024
+_READ_CHUNK_BYTES = 64 * 1024
+
+SGLANG_LANGUAGES: tuple[str, ...] = (
+    "Chinese",
+    "English",
+    "Japanese",
+    "Korean",
+    "German",
+    "French",
+    "Russian",
+    "Portuguese",
+    "Spanish",
+    "Italian",
+)
+
+CUSTOMVOICE_SPEAKERS: tuple[str, ...] = (
+    "Serena",
+    "Vivian",
+    "Uncle_Fu",
+    "Ryan",
+    "Aiden",
+    "Ono_Anna",
+    "Sohee",
+    "Eric",
+    "Dylan",
+    "default",
+)
+
+TASK_TYPE = {"builtin": "CustomVoice", "clone": "Base", "design": "VoiceDesign"}
+
+# qtts forwards only these sampling knobs.  ``do_sample`` and the knobs qtts
+# does not expose (speed/sample_rate/epsilon_cutoff) never reach the server.
+FORWARD_SAMPLING = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "repetition_penalty",
+    "max_new_tokens",
+)
+
+_MODEL_ID_RE = re.compile(
+    r"^(?:.*/)?Qwen3[-_]TTS[-_].+[-_](?P<size>0\.6B|1\.7B)[-_]"
+    r"(?P<variant>CustomVoice|Base|VoiceDesign)$",
+    re.IGNORECASE,
+)
+
+_MEDIA_TYPES = {
+    "WAV": "audio/wav",
+    "FLAC": "audio/flac",
+    "OGG": "audio/ogg",
+    "MP3": "audio/mpeg",
+    "MPEG": "audio/mpeg",
+}
+
+
+@dataclass(frozen=True)
+class ParsedModel:
+    model_id: str
+    kind: str  # builtin / clone / design
+    tts_model_type: str  # custom_voice / base / voice_design
+    size: str  # 1b7 / 0b6
+    supports_instruct: bool
+    variant: str  # CustomVoice / Base / VoiceDesign
+
+
+def parse_model_id(model_id: str) -> ParsedModel:
+    value = str(model_id).strip()
+    match = _MODEL_ID_RE.match(value)
+    if not match:
+        raise UsageError(
+            "--backend-model must name a Qwen3-TTS checkpoint: "
+            "Qwen3-TTS-12Hz-{0.6B|1.7B}-{CustomVoice|Base} or "
+            "Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+            details={"backend": NAME, "model": value},
+        )
+    size = "0b6" if match.group("size").lower() == "0.6b" else "1b7"
+    variant = match.group("variant").lower()
+    if size == "0b6" and variant == "voicedesign":
+        raise UsageError(
+            "Qwen3-TTS-12Hz-0.6B-VoiceDesign does not exist upstream; "
+            "VoiceDesign requires the 1.7B checkpoint",
+            details={"backend": NAME, "model": value},
+        )
+    if variant == "customvoice":
+        kind, tts_model_type = "builtin", "custom_voice"
+        supports_instruct = size == "1b7"
+    elif variant == "base":
+        kind, tts_model_type = "clone", "base"
+        supports_instruct = False
+    else:
+        kind, tts_model_type = "design", "voice_design"
+        supports_instruct = True
+    return ParsedModel(
+        model_id=value,
+        kind=kind,
+        tts_model_type=tts_model_type,
+        size=size,
+        supports_instruct=supports_instruct,
+        variant=(
+            "CustomVoice"
+            if variant == "customvoice"
+            else "VoiceDesign"
+            if variant == "voicedesign"
+            else "Base"
+        ),
+    )
+
+
+def normalize_base_url(raw: Optional[str]) -> str:
+    """Validate and canonicalize ``SGLANG_BASE_URL`` (exit 2 on bad shape)."""
+    value = DEFAULT_BASE_URL if raw is None else str(raw).strip()
+    if not value:
+        raise UsageError(
+            "SGLANG_BASE_URL must not be empty",
+            details={"variable": "SGLANG_BASE_URL"},
+        )
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        # Accessing ``port`` performs the range/numeric validation that
+        # ``urlsplit`` itself defers.
+        parsed.port
+    except ValueError as exc:
+        raise UsageError(
+            f"SGLANG_BASE_URL is not a valid URL: {exc}",
+            details={"variable": "SGLANG_BASE_URL"},
+        ) from None
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise UsageError(
+            "SGLANG_BASE_URL must use http:// or https://",
+            details={"variable": "SGLANG_BASE_URL"},
+        )
+    if not parsed.netloc:
+        raise UsageError(
+            "SGLANG_BASE_URL must include a host",
+            details={"variable": "SGLANG_BASE_URL"},
+        )
+    if "@" in parsed.netloc:
+        raise UsageError(
+            "SGLANG_BASE_URL must not contain userinfo; use SGLANG_API_KEY instead",
+            details={"variable": "SGLANG_BASE_URL"},
+        )
+    if parsed.query or parsed.fragment:
+        raise UsageError(
+            "SGLANG_BASE_URL must not contain a query string or fragment",
+            details={"variable": "SGLANG_BASE_URL"},
+        )
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    path = parsed.path.rstrip("/")
+    return urllib.parse.urlunsplit((scheme, netloc, path, "", ""))
+
+
+def timeout_s() -> float:
+    raw = os.environ.get("SGLANG_TIMEOUT")
+    if raw is None:
+        return DEFAULT_TIMEOUT_S
+    text = str(raw).strip()
+    if not text:
+        raise UsageError(
+            "SGLANG_TIMEOUT must be a finite positive number",
+            details={"variable": "SGLANG_TIMEOUT"},
+        )
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        raise UsageError(
+            "SGLANG_TIMEOUT must be a finite positive number",
+            details={"variable": "SGLANG_TIMEOUT"},
+        ) from None
+    if not math.isfinite(value) or value <= 0.0:
+        raise UsageError(
+            "SGLANG_TIMEOUT must be a finite positive number",
+            details={"variable": "SGLANG_TIMEOUT"},
+        )
+    return value
+
+
+def api_key_from_env() -> Optional[str]:
+    value = os.environ.get("SGLANG_API_KEY")
+    if value is None or value == "":
+        return None
+    if "\r" in value or "\n" in value:
+        raise UsageError(
+            "SGLANG_API_KEY must not contain CR or LF",
+            details={"variable": "SGLANG_API_KEY"},
+        )
+    return value
+
+
+def backend_identity(base_url: str, model_id: str) -> str:
+    return f"{NAME}:{base_url}:{model_id}"
+
+
+def synthetic_model(model_id: str, base_url: str) -> ModelInfo:
+    parsed = parse_model_id(model_id)
+    return ModelInfo(
+        path=Path(f"<{NAME}:{base_url}:{parsed.model_id}>"),
+        name=parsed.model_id,
+        model_type="qwen3_tts",
+        tts_model_type=parsed.tts_model_type,
+        kind=parsed.kind,
+        size=parsed.size,
+        speakers=(
+            list(CUSTOMVOICE_SPEAKERS) if parsed.kind == "builtin" else []
+        ),
+        languages=list(SGLANG_LANGUAGES),
+        supports_instruct=parsed.supports_instruct,
+        tokenizer_type=None,
+        revision=None,
+        fingerprint=f"{NAME}:{parsed.model_id}",
+    )
+
+
+def capabilities_for(model: ModelInfo) -> BackendCapabilities:
+    kind = model.kind
+    if kind == "builtin" and model.supports_instruct:
+        instruct_modes = frozenset({"builtin"})
+    elif kind == "design":
+        instruct_modes = frozenset({"design"})
+    else:
+        instruct_modes = frozenset()
+    return BackendCapabilities(
+        modes=frozenset({kind}),
+        instruct_modes=instruct_modes,
+        sampling=frozenset(FORWARD_SAMPLING),
+        languages=SGLANG_LANGUAGES,
+        remote=True,
+        notes=(
+            "one checkpoint per server",
+            "non-streaming WAV",
+            "requires sglang-omni 0.2.0",
+            "reference audio <= 10 MiB",
+        ),
+    )
+
+
+# Tests replace this seam; nothing at module import opens a socket.
+def _urlopen(request: urllib.request.Request, timeout: float):
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
+def _decode_wav(payload: bytes) -> tuple[np.ndarray, int]:
+    try:
+        import soundfile
+
+        data, sr = soundfile.read(
+            io.BytesIO(payload), dtype="float32", always_2d=True
+        )
+    except Exception as exc:
+        raise ModelError(
+            f"sglang audio could not be decoded: {exc}",
+            details={"backend": NAME, "bytes": len(payload)},
+        ) from exc
+    array = np.asarray(data, dtype=np.float32)
+    if array.ndim != 2 or array.shape[0] == 0 or array.shape[1] == 0:
+        raise ModelError(
+            "sglang returned empty audio",
+            details={"backend": NAME, "shape": list(array.shape)},
+        )
+    mono = array.mean(axis=1, dtype=np.float64).astype(np.float32)
+    if not np.all(np.isfinite(mono)):
+        raise ModelError(
+            "sglang returned non-finite audio", details={"backend": NAME}
+        )
+    if float(sr) <= 0.0 or not float(sr).is_integer():
+        raise ModelError(
+            f"sglang returned invalid sample rate: {sr!r}",
+            details={"backend": NAME},
+        )
+    return np.ascontiguousarray(mono, dtype=np.float32), int(sr)
+
+
+def _ref_audio_path(store: VoiceStore, name: str) -> Path:
+    meta = store.require(name)
+    source = meta.get("source") or {}
+    ref = source.get("ref_audio")
+    if not ref:
+        raise InputError(
+            f"voice {name} has no reference audio for sglang cloning",
+            details={"backend": NAME, "voice": name},
+        )
+    base = store.dir_for(name).resolve()
+    try:
+        candidate = (base / str(ref)).resolve()
+    except OSError as exc:
+        raise InputError(
+            f"voice {name} reference audio cannot be resolved: {exc}",
+            details={"backend": NAME, "voice": name},
+        ) from exc
+    if candidate != base and base not in candidate.parents:
+        raise InputError(
+            f"voice {name} reference audio escapes the voice directory",
+            details={"backend": NAME, "voice": name, "path": str(candidate)},
+        )
+    if not candidate.is_file():
+        raise InputError(
+            f"voice {name} reference audio not found: {candidate}",
+            details={"backend": NAME, "voice": name, "path": str(candidate)},
+        )
+    return candidate
+
+
+def _media_type(path: Path) -> str:
+    try:
+        import soundfile
+
+        fmt = soundfile.info(str(path)).format
+    except Exception:
+        return "audio/wav"
+    return _MEDIA_TYPES.get(str(fmt).upper(), "audio/wav")
+
+
+def _data_url(path: Path) -> str:
+    try:
+        payload = path.read_bytes()
+    except OSError as exc:
+        raise InputError(
+            f"cannot read reference audio {path}: {exc}",
+            details={"backend": NAME, "path": str(path)},
+        ) from exc
+    encoded = base64.b64encode(payload).decode("ascii")
+    return f"data:{_media_type(path)};base64,{encoded}"
+
+
+def _check_reference_size(path: Path) -> None:
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise InputError(
+            f"cannot stat reference audio {path}: {exc}",
+            details={"backend": NAME, "path": str(path)},
+        ) from exc
+    if size > MAX_REFERENCE_AUDIO_BYTES:
+        raise InputError(
+            f"reference audio is {size} bytes; sglang accepts at most "
+            f"{MAX_REFERENCE_AUDIO_BYTES} bytes (10 MiB)",
+            details={
+                "backend": NAME,
+                "path": str(path),
+                "bytes": size,
+                "limit": MAX_REFERENCE_AUDIO_BYTES,
+            },
+        )
+
+
+def _parse_header_sample_rate(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _short_text(value: Any) -> str:
+    if isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = json.dumps(value, ensure_ascii=False)
+        except Exception:
+            text = str(value)
+    return " ".join(text.split())[:500]
+
+
+def _server_error(raw: bytes, status: int) -> tuple[str, dict[str, Any]]:
+    """Extract a safe, bounded message from an error body (never the request)."""
+    text = raw.decode("utf-8", "replace")
+    message: Optional[str] = None
+    details: dict[str, Any] = {"backend": NAME, "status": status}
+    try:
+        data = json.loads(text)
+    except Exception:
+        data = None
+    if isinstance(data, dict):
+        error = data.get("error")
+        if isinstance(error, dict):
+            message = _short_text(error.get("message") or "")
+            details["server_type"] = error.get("type")
+            details["param"] = error.get("param")
+            details["code"] = error.get("code")
+        elif "detail" in data:
+            message = "request validation failed: " + _short_text(data["detail"])
+        else:
+            message = _short_text(data)
+    if not message:
+        message = _short_text(text) or f"HTTP {status}"
+    return message, details
+
+
+def _read_capped(response: Any) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = response.read(_READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_RESPONSE_BYTES:
+            raise ModelError(
+                f"sglang response exceeds {MAX_RESPONSE_BYTES} bytes",
+                details={"backend": NAME, "limit": MAX_RESPONSE_BYTES},
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _http_error(exc: urllib.error.HTTPError) -> QttsError:
+    status = int(exc.code)
+    try:
+        raw = exc.read()
+    except Exception:
+        raw = b""
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
+    message, details = _server_error(raw, status)
+    prefix = f"sglang request failed (HTTP {status}): {message}"
+    if status in (400, 422):
+        return InputError(prefix, details=details)
+    if status == 413:
+        return InputError(
+            prefix
+            + "; the request body was too large: reduce the reference audio "
+            "size or raise the reverse proxy client_max_body_size",
+            details=details,
+        )
+    if status in (401, 403):
+        return ModelError(
+            prefix + "; check SGLANG_API_KEY and gateway credentials",
+            details=details,
+        )
+    if status == 404:
+        return ModelError(
+            prefix + "; check SGLANG_BASE_URL and that /v1/audio/speech exists",
+            details=details,
+        )
+    if status == 407:
+        return ModelError(
+            prefix + "; check the HTTP proxy credentials",
+            details=details,
+        )
+    if status in (408, 429) or 500 <= status <= 599:
+        return ModelError(prefix, details=details)
+    if 400 <= status <= 499:
+        return InputError(prefix, details=details)
+    return ModelError(prefix, details=details)
+
+
+def preflight(plan, cfg, args) -> None:
+    """Metadata-only checks: offline, reference files, instruct/description."""
+    if getattr(cfg, "offline", False):
+        raise UsageError(
+            "sglang backend cannot be used with --offline",
+            details={"backend": NAME},
+        )
+    store = VoiceStore(cfg.data_dir)
+    voices = [plan.voice, *[seg.voice for seg in plan.segments if seg.voice is not None]]
+    seen: set[int] = set()
+    for voice in voices:
+        if id(voice) in seen:
+            continue
+        seen.add(id(voice))
+        if voice.mode == "clone":
+            if not voice.voice_name:
+                raise InputError(
+                    "clone voice is missing its profile name",
+                    details={"backend": NAME},
+                )
+            path = _ref_audio_path(store, voice.voice_name)
+            _check_reference_size(path)
+            if voice.icl and not (voice.ref_text and voice.ref_text.strip()):
+                raise InputError(
+                    f"ICL voice {voice.voice_name} requires ref_text for sglang",
+                    details={
+                        "backend": NAME,
+                        "voice": voice.voice_name,
+                        "mode": "icl",
+                    },
+                )
+        elif voice.mode == "builtin":
+            if not voice.speaker:
+                raise InputError(
+                    "builtin generation requires a speaker",
+                    details={"backend": NAME},
+                )
+        elif voice.mode == "design":
+            if not (voice.description or getattr(plan, "instruct", None)):
+                raise InputError(
+                    "design generation requires a description",
+                    details={"backend": NAME},
+                )
+
+
+def configured() -> bool:
+    return True
+
+
+class SglangBackend:
+    name = NAME
+
+    def __init__(
+        self,
+        cfg,
+        model: ModelInfo,
+        *,
+        base_url: str,
+        timeout: float,
+        api_key: Optional[str],
+    ) -> None:
+        self.cfg = cfg
+        self.model_info = model
+        self.model: Any = None
+        self.device: Optional[str] = None
+        self.dtype_name: Optional[str] = None
+        self.load_ms: Optional[float] = None
+        self.capabilities = capabilities_for(model)
+        self.base_url = base_url
+        self.timeout = timeout
+        self.api_key = api_key
+
+    def load(self) -> "SglangBackend":
+        if self.model is None:
+            started = time.perf_counter()
+            self.model = self  # sentinel: a remote backend has no local engine
+            self.load_ms = (time.perf_counter() - started) * 1000.0
+        return self
+
+    def build_clone_prompt_items(self, store, voice_name: str) -> Any:
+        path = _ref_audio_path(store, voice_name)
+        _check_reference_size(path)
+        meta = store.require(voice_name)
+        source = meta.get("source") or {}
+        mode = str(source.get("mode") or "icl").lower()
+        return {
+            "data_url": _data_url(path),
+            "ref_text": source.get("ref_text"),
+            "x_vector_only_mode": mode != "icl",
+        }
+
+    def _body(
+        self,
+        *,
+        text: str,
+        language: str,
+        mode: str,
+        speaker: Optional[str],
+        instruct: Optional[str],
+        prompt_items: Any,
+        sampling: Optional[dict[str, Any]],
+        seed: int,
+    ) -> dict[str, Any]:
+        task_type = TASK_TYPE.get(mode)
+        if task_type is None:
+            raise CapabilityError(
+                f"sglang backend does not support mode {mode!r}",
+                details={"backend": NAME, "mode": mode},
+            )
+        body: dict[str, Any] = {
+            "model": self.model_info.name,
+            "input": text,
+            "task_type": task_type,
+            "language": language,
+            "response_format": "wav",
+            "stream": False,
+            "seed": int(seed),
+        }
+        values = sampling or {}
+        for key in FORWARD_SAMPLING:
+            if key not in values:
+                continue
+            value = values[key]
+            body[key] = int(value) if key in ("top_k", "max_new_tokens") else value
+        if mode == "builtin":
+            if not speaker:
+                raise InputError(
+                    "builtin generation requires a speaker",
+                    details={"backend": NAME},
+                )
+            body["voice"] = speaker
+            if instruct:
+                if not self.model_info.supports_instruct:
+                    raise CapabilityError(
+                        f"{self.model_info.name} does not support --instruct",
+                        details={"backend": NAME, "model": self.model_info.name},
+                    )
+                body["instructions"] = instruct
+        elif mode == "design":
+            if not instruct:
+                raise CapabilityError(
+                    "design generation requires a description",
+                    details={"backend": NAME},
+                )
+            body["instructions"] = instruct
+        else:
+            if not isinstance(prompt_items, dict) or not prompt_items.get("data_url"):
+                raise ModelError(
+                    "sglang clone mode requires reference audio prompt items",
+                    details={"backend": NAME},
+                )
+            reference: dict[str, Any] = {
+                "audio_path": prompt_items["data_url"]
+            }
+            if prompt_items.get("x_vector_only_mode"):
+                body["x_vector_only_mode"] = True
+            else:
+                ref_text = prompt_items.get("ref_text")
+                if not (isinstance(ref_text, str) and ref_text.strip()):
+                    raise InputError(
+                        "ICL clone mode requires a reference transcript",
+                        details={"backend": NAME},
+                    )
+                reference["text"] = ref_text
+            body["references"] = [reference]
+        return body
+
+    def generate(
+        self,
+        *,
+        text: str,
+        language: str,
+        mode: str,
+        speaker: Optional[str] = None,
+        instruct: Optional[str] = None,
+        prompt_items: Any = None,
+        sampling: Optional[dict[str, Any]] = None,
+        seed: int = 1234,
+    ) -> tuple[np.ndarray, int, dict[str, Any]]:
+        self.load()
+        body = self._body(
+            text=text,
+            language=language,
+            mode=mode,
+            speaker=speaker,
+            instruct=instruct,
+            prompt_items=prompt_items,
+            sampling=sampling,
+            seed=seed,
+        )
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "audio/wav",
+            "User-Agent": f"qtts/{__version__}",
+        }
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        request = urllib.request.Request(
+            f"{self.base_url}/v1/audio/speech",
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        started = time.perf_counter()
+        try:
+            with _urlopen(request, self.timeout) as response:
+                payload = _read_capped(response)
+                finish_reason = response.headers.get("X-Finish-Reason")
+                request_id = response.headers.get("X-Request-Id")
+                header_sr = _parse_header_sample_rate(
+                    response.headers.get("X-Sample-Rate")
+                )
+        except urllib.error.HTTPError as exc:
+            raise _http_error(exc) from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise ModelError(
+                f"sglang request failed: {reason}; check the server is "
+                f"reachable at {self.base_url}/health",
+                details={"backend": NAME, "timeout_s": self.timeout},
+            ) from exc
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        audio, sr = _decode_wav(payload)
+        if header_sr is not None and header_sr != sr:
+            logger.debug(
+                "sglang X-Sample-Rate %s disagrees with WAV header %s", header_sr, sr
+            )
+        info = {
+            "generate_ms": round(elapsed_ms, 1),
+            "sample_rate": sr,
+            "duration_s": round(len(audio) / float(sr), 3),
+            "mode": mode,
+            "language": language,
+            "backend": NAME,
+            "request_id": request_id,
+            "finish_reason": finish_reason,
+            "header_sample_rate": header_sr,
+        }
+        return audio, sr, info
+
+    def release(self) -> None:
+        self.model = None

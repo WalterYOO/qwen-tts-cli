@@ -357,6 +357,12 @@ def resolve_voice(
             "prompt_sha256": prompt_sha,
             "mode": "icl" if icl else "xvec",
         }
+        # Backends that only need ref.wav do not require prompt.safetensors.
+        # Include the reference audio hash so replacing it invalidates cached
+        # audio (and matches batch's job_key, which uses to_dict()).
+        ref_audio_sha = source.get("ref_audio_sha256")
+        if prompt_sha is None and isinstance(ref_audio_sha, str) and ref_audio_sha:
+            identity["ref_audio_sha256"] = ref_audio_sha
         # ICL prompt items embed ref_text; editing it must invalidate cached
         # audio even when prompt.safetensors is unchanged.
         if icl:

@@ -113,6 +113,7 @@ pip install -e ".[dev]"         # pytest
 # 可选后端（不装也能使用默认 transformers 后端）
 pip install "dashscope>=2.0.1"  # DashScope 实时 TTS
 pip install "vllm-omni"         # vLLM-Omni 离线 batch，仅 Linux + GPU
+# sglang 后端无需客户端包：HTTP 走标准库，服务端运行 sglang-omni 即可
 ```
 
 如果 `pip check` 报 `qwen-tts requires transformers==4.57.3`，属于上述已知冲突；只要 `doctor` 与集成测试通过即可继续。
@@ -578,7 +579,7 @@ qtts say [TEXT | - | --file FILE | --script FILE | --stdin --jsonl]
   [--max-new-tokens N]
   [--pause-ms N]
   [--model MODEL]
-  [--backend transformers|dashscope|vllm-omni|PLUGIN] [--backend-model ID]
+  [--backend transformers|dashscope|vllm-omni|sglang|PLUGIN] [--backend-model ID]
   [--takes N --select cer,speaker-sim,lufs] [--asr-model PATH|ID]
   [--qc] [--reference-voice NAME]
   [--max-clipping-ratio N] [--target-lufs N --lufs-tolerance N]
@@ -637,7 +638,7 @@ qtts design prune RUN_DIR --keep N [--dry-run | --yes] [--json]
 ```text
 qtts script lint FILE [--model MODEL] [--lexicon FILE.json]
 qtts script compile FILE -o PLAN.json [--model MODEL] [--lexicon FILE.json]
-  [--backend transformers|dashscope|vllm-omni|PLUGIN] [--backend-model ID]
+  [--backend transformers|dashscope|vllm-omni|sglang|PLUGIN] [--backend-model ID]
 ```
 
 - 脚本 schema：`schema_version: 1`；`defaults` 支持 `voice/language/format/seed/max_new_tokens/pause_ms/instruct`；`segments[]` 支持 `id/text/role/voice/language/instruct/pause_after_ms/seed/max_new_tokens`。
@@ -838,7 +839,7 @@ qtts finetune eval --project FILE
 ### `qtts serve`
 
 ```text
-qtts serve [--backend transformers|dashscope|vllm-omni|PLUGIN]
+qtts serve [--backend transformers|dashscope|vllm-omni|sglang|PLUGIN]
   [--backend-model ID] [--model NAME]
   [--api native|openai|both]
   [--host 127.0.0.1] [--port 8000] [--allowed-host HOST ...]
@@ -1036,11 +1037,17 @@ qtts completion --uninstall
 | `transformers`（默认） | 不接受 | builtin / clone / design、instruct、全部 sampling | 本地 `qwen-tts` |
 | `dashscope` | 远程 model id，默认 `qwen3-tts-flash-realtime` | 仅 `builtin:`；不转发 instruct；无 sampling | `dashscope>=2.0.1` |
 | `vllm-omni` | 不接受（用 `--model` 选本地模型） | builtin / clone / design；clone 只需 `ref.wav` | Linux + GPU 的 `vllm-omni`，离线 batch |
+| `sglang` | 服务端 checkpoint id，默认 `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` | 每个 checkpoint 一种模式：CustomVoice→builtin（1.7B 支持 instruct）、Base→clone、VoiceDesign→design；sampling 仅转发 temperature/top_p/top_k/repetition_penalty/max_new_tokens | 远程 `sglang-omni` 的 `/v1/audio/speech`；客户端只用标准库 |
 | 插件 | 插件自定义 | 由插件 `capabilities()` 声明 | 插件自行管理 |
 
-- `--model` 与 `--backend-model` 互斥；`transformers`/`vllm-omni` 拒绝 `--backend-model`，`dashscope` 与插件拒绝 `--model`，违反退出 2。`Config` 也支持文件级 `backend`/`backend_model`，CLI 显式值优先。
+- `--model` 与 `--backend-model` 互斥；`transformers`/`vllm-omni` 拒绝 `--backend-model`，`dashscope`、`sglang` 与插件拒绝 `--model`，违反退出 2。`Config` 也支持文件级 `backend`/`backend_model`，CLI 显式值优先。
+- `voice:<name>` 的预检按 `voice.json.kind` 分类：clone→clone、design→design、finetune→builtin（本地后端）或退出 4（远端后端，错误里说明该后端为何不能加载本地 finetune checkpoint）。不再一律当作 clone。
 - `dashscope` 读取 `DASHSCOPE_API_KEY`、可选的 `DASHSCOPE_WORKSPACE` 与 `DASHSCOPE_REGION`（默认 `cn-beijing`）。key 永不出现在 identity/报告；`--dry-run` 不要求 key 并输出 `backend.configured=false`，真实生成缺 key 退出 3，与 `--offline` 同用退出 2。`voice:`/`design:`/`--instruct` 在创建 client 前退出 4。`--takes`、`--qc --reference-voice` 与 `--select speaker-sim` 需要本地 `transformers` 后端，否则退出 2。
-- `vllm-omni` clone 从 `voice.json` 的 `source.ref_audio` 读取参考音频；路径 resolve 后必须仍在音色目录内，缺失/越界退出 4。ICL 模式还要求非空 `ref_text`。模块导入、`--dry-run` 与 `plugins list` 都不会 import `dashscope`/`vllm_omni`/`torch`/`qwen_tts`。
+- `vllm-omni` clone 从 `voice.json` 的 `source.ref_audio` 读取参考音频；路径 resolve 后必须仍在音色目录内，缺失/越界退出 4。ICL 模式还要求非空 `ref_text`。模块导入、`--dry-run` 与 `plugins list` 都不会 import `dashscope`/`vllm_omni`/`torch`/`qwen_tts`；`sglang` 后端没有任何可选运行时导入（HTTP 只用标准库 `urllib`）。
+- `sglang` 连接 `SGLANG_BASE_URL`（默认 `http://localhost:8000`，仅 http/https，拒绝 userinfo/query/fragment），`SGLANG_TIMEOUT` 默认 600 秒，可选 `SGLANG_API_KEY` 作为 Bearer（拒绝 CR/LF）。这些值在解析后端时快照，之后修改环境变量不影响已解析的 spec。`--offline`、非法 URL/超时/key 退出 2；`--backend-model` 选择服务端 checkpoint（VoiceDesign 只有 1.7B）。voice 种类与 checkpoint 不匹配（例如向 CustomVoice 服务器传 `design:`）退出 4，错误 details 带 `supported`/`model_kind`/`identity`。
+- `sglang` clone 从 `voice.json` 的 `source.ref_audio` 读取参考音频（≤10 MiB，resolve 后必须在音色目录内），以 base64 data URL 随请求发送；xvec 只发参考音频，ICL 还要求非空 `ref_text`。`voice:<name>` 按 `voice.json.kind` 解释：design recipe 走 design，finetune 因绑定本地 checkpoint 而退出 4（请在匹配的 CustomVoice 服务器上用 `builtin:<speaker>`）。
+- `sglang` 请求 `response_format=wav`、`stream=false`；服务端 `X-Request-Id`/`X-Finish-Reason` 写入 JSON，`X-Sample-Rate` 仅供诊断（以 WAV 头为准）。响应上限 512 MiB。HTTP 400/422/413 退出 4；401/403/404/407/408/429/5xx 与连接失败退出 3。
+- 不依赖 frozen prompt 的 clone 后端（`sglang`/`vllm-omni`）把 `source.ref_audio_sha256` 纳入 voice identity、cache key 与 batch `job_key`；替换参考音频即使没有 `prompt.safetensors` 也会使缓存失效。带 frozen prompt 的音色仍只以 prompt 哈希为准。
 - 本地 aligner、speaker-similarity QC 与 takes 始终使用 `--model-dir` 扫描到的本地模型，与 TTS 后端无关。远程后端的 payload/recipe 中 `device="remote"`、`dtype=null`。
 - `batch --resume` 会先读取已有 `plan.json`；`backend_identity` 与本次不同（旧 plan 无该字段视为 `transformers`）时在 `mkdir`/写文件前退出 2。
 

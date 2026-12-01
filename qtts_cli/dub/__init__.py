@@ -894,6 +894,8 @@ def build(cfg: Any, args: Any, *, runner: Any = None) -> dict[str, Any]:
 
     warnings: list[str] = []
     spec = resolve_backend(getattr(args, "backend", None), cfg, args)
+    if spec.remote and cfg.offline:
+        raise UsageError("--offline cannot be used with a remote backend")
     models = synth.load_models(cfg, spec)
     store = VoiceStore(cfg.data_dir)
 

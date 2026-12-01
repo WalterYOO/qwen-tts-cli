@@ -240,11 +240,9 @@ def prepare_jobs(
     backend_identity = (
         backend_spec.identity if backend_spec is not None else "transformers"
     )
-    if backend_spec is not None:
-        from .backends.registry import preflight_voice_ref
-
-        for request in requests:
-            preflight_voice_ref(request["voice"], backend_spec)
+    # ``voice.json`` is read at most once per distinct ref; the preflight call
+    # itself lives inside the per-request try so failures keep line/id context.
+    preflighted_voices: set[str] = set()
     out_root = Path(out_dir).expanduser()
     used_paths: dict[str, str] = {}
     jobs: list[dict[str, Any]] = []
@@ -294,6 +292,14 @@ def prepare_jobs(
         used_paths[canonical_out] = request["id"]
         job_cfg = dataclasses.replace(cfg, seed=int(seed), json=False)
         try:
+            if backend_spec is not None:
+                from .backends.registry import preflight_voice_ref
+
+                if request["voice"] not in preflighted_voices:
+                    preflight_voice_ref(
+                        request["voice"], backend_spec, voice_store
+                    )
+                    preflighted_voices.add(request["voice"])
             plan = build_plan(
                 job_cfg,
                 text=request["text"],
