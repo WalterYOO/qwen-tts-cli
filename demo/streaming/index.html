@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>qtts · 真流式 TTS 演示</title>
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+<main class="shell">
+  <header class="hero">
+    <div>
+      <div class="eyebrow">Qwen3-TTS · sglang-omni · RTX 4090</div>
+      <h1>真流式语音合成</h1>
+      <p class="sub">生成的同时传输，边生成边播放。看“已生成”如何一路跑在“已播放”前面。</p>
+    </div>
+    <div class="badge" id="conn">连接中…</div>
+  </header>
+
+  <section class="panel controls">
+    <div class="row">
+      <label class="field grow">
+        <span>文本</span>
+        <textarea id="text" rows="3">大家好，这里是在本地 GPU 服务器上运行的 Qwen3-TTS 真流式合成演示。你现在听到的每一个字，都是在生成的同时实时传过来的音频，而不是等整段语音全部合成完毕再播放。注意下面的曲线：已生成的进度会一直跑在已播放的进度前面，这就是真流式的手感。</textarea>
+      </label>
+    </div>
+    <div class="row wrap">
+      <label class="field">
+        <span>音色</span>
+        <select id="voice">
+          <option value="builtin:Vivian">Vivian</option>
+          <option value="builtin:Serena">Serena</option>
+          <option value="builtin:Ryan">Ryan</option>
+          <option value="builtin:Uncle_Fu">Uncle Fu</option>
+          <option value="builtin:Ono_Anna">Ono Anna</option>
+          <option value="builtin:Dylan">Dylan</option>
+        </select>
+      </label>
+      <div class="field">
+        <span>模式</span>
+        <div class="segmented" id="mode">
+          <button data-mode="stream" class="active">真流式</button>
+          <button data-mode="buffered">缓冲对照</button>
+        </div>
+      </div>
+      <div class="field grow"></div>
+      <button id="stop" class="ghost" disabled>停止</button>
+      <button id="run" class="primary">开始合成</button>
+    </div>
+    <div class="hint" id="modeHint">流式：response_format=pcm，stream_format=sse，收到一块播一块。</div>
+  </section>
+
+  <section class="metrics">
+    <div class="metric accent">
+      <div class="k">首音延迟</div>
+      <div class="v"><span id="mTtfa">—</span><small>ms</small></div>
+      <div class="d" id="mTtfaNote">请求 → 第一块音频到达</div>
+    </div>
+    <div class="metric">
+      <div class="k">已生成</div>
+      <div class="v"><span id="mGen">0.0</span><small>s</small></div>
+      <div class="d" id="mGenNote">音频时长</div>
+    </div>
+    <div class="metric">
+      <div class="k">已播放</div>
+      <div class="v"><span id="mPlay">0.0</span><small>s</small></div>
+      <div class="d" id="mPlayNote">实际出声</div>
+    </div>
+    <div class="metric">
+      <div class="k">领先量</div>
+      <div class="v"><span id="mLead">0.0</span><small>s</small></div>
+      <div class="d">生成 − 播放</div>
+    </div>
+    <div class="metric">
+      <div class="k">实时倍率</div>
+      <div class="v"><span id="mRate">—</span><small>×</small></div>
+      <div class="d" id="mRateNote">生成音频 ÷ 生成墙钟</div>
+    </div>
+    <div class="metric">
+      <div class="k">分块</div>
+      <div class="v"><span id="mChunks">0</span></div>
+      <div class="d" id="mBytes">0 B</div>
+    </div>
+  </section>
+
+  <section class="panel chartPanel">
+    <div class="panelHead">
+      <h2>生成进度 vs 播放进度</h2>
+      <div class="legend">
+        <span><i class="dot gen"></i>已生成</span>
+        <span><i class="dot play"></i>已播放</span>
+        <span><i class="dot ref"></i>1× 实时参考</span>
+      </div>
+    </div>
+    <canvas id="chart" height="260"></canvas>
+    <div class="chartFoot">
+      <span id="status">等待开始</span>
+      <span class="mono" id="clock">0.0 s</span>
+    </div>
+  </section>
+
+  <section class="panel split">
+    <div>
+      <div class="panelHead"><h2>实时播放波形</h2><span class="mono" id="srTag">—</span></div>
+      <canvas id="scope" height="140"></canvas>
+      <div class="meter"><div id="level"></div></div>
+    </div>
+    <div>
+      <div class="panelHead"><h2>分块到达</h2><span class="mono" id="chunkTag">每块时长</span></div>
+      <canvas id="chunks" height="140"></canvas>
+    </div>
+  </section>
+
+  <section class="panel compare">
+    <div class="panelHead"><h2>两种模式的首音延迟</h2><span class="mono">同一进程实测</span></div>
+    <div class="bars">
+      <div class="barRow">
+        <span class="barLabel">真流式</span>
+        <div class="barTrack"><div class="barFill stream" id="barStream"></div></div>
+        <span class="barVal mono" id="vStream">—</span>
+      </div>
+      <div class="barRow">
+        <span class="barLabel">缓冲对照</span>
+        <div class="barTrack"><div class="barFill buffered" id="barBuffered"></div></div>
+        <span class="barVal mono" id="vBuffered">—</span>
+      </div>
+    </div>
+    <div class="hint">两种模式各跑一次即可对比。缓冲模式要等整段 WAV 合成完毕才开始播放。</div>
+  </section>
+
+  <div class="error" id="error" hidden></div>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>
