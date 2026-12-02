@@ -309,7 +309,11 @@ SGLANG_BASE_URL=http://127.0.0.1:8000/v1 SGLANG_API_KEY=... \
 - `sglang`：`--backend-model` 必须是 `Qwen3-TTS-12Hz-{0.6B,1.7B}-{CustomVoice,Base}`
   或 `Qwen3-TTS-12Hz-1.7B-VoiceDesign`，checkpoint 决定唯一模式（CustomVoice→builtin、
   Base→clone、VoiceDesign→design）；voice 种类不匹配在请求前退出 4。
-  `--instruct` 仅 1.7B CustomVoice 与 VoiceDesign。
+  `--instruct` 仅 1.7B CustomVoice 与 VoiceDesign。`qtts serve` 的 OpenAI 流式请求
+  （`stream_format: audio|sse`）会以 `stream=true` + `response_format=pcm`
+  读取上游 PCM 分块并即时转发；普通 CLI/batch 仍是整段 WAV。会校验
+  `X-Channels`/`X-Bit-Depth`（仅 mono/s16），流结束后最多 1 秒取 `finish_reason`。
+  服务端不支持流式时自动回退整段 WAV（仅限错误指向 stream/pcm/response_format）。
 - 远程 clone 的参考音频以 base64 data URL 随请求发送；`sglang` 上限 10 MiB，
   且每次请求前重算 `ref.wav` 的 sha256，手工替换后需 `voice add --force`，
   否则退出 4。替换参考音频会改变缓存身份（`source.ref_audio_sha256` 入 key）。

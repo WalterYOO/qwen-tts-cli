@@ -5,6 +5,12 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- **`sglang` 真流式**：`qtts serve` 的 OpenAI 流式请求（`stream_format: audio|sse`）现在向 sglang-omni 发送 `stream=true` + `response_format=pcm`，按 chunked 响应的到达节奏读取 s16le mono PCM，转成 float32 后立即喂给 `sink`/编码器；首块延迟从“整句合成完”降到服务端首个音频块。`say.run(sink=...)` 仅在 sink 存在时选择 `generate_stream()`，普通 CLI/batch 仍走整段 WAV。流结束后 best-effort `GET /v1/audio/speech/{request_id}` 取 `finish_reason`（1 秒上限、不计入 `generate_ms`；`length` 仍触发截断 warning）；校验 `X-Channels`/`X-Bit-Depth` 为 mono/s16，缺失 `X-Sample-Rate` 时按 24 kHz 并 warning；服务端忽略 `stream` 返回 WAV（含 octet-stream 的 RIFF）时按单块处理，仅当 400/422 指向 `stream`/`pcm`/`response_format` 才回退整段 WAV，其他输入错误不重试。`say.run(sink=...)` 在每块之间响应 `cancel_check`，失败时自行 `sink.abort()`。
+
 ## [0.4.4] - 2026-12-01
 
 ### Added

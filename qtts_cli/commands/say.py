@@ -531,79 +531,130 @@ def run(
     segment_meta = []
     backend_warnings: list[str] = []
     first_sr: Optional[int] = None
+    sink_begun = False
 
-    for seg_index, seg in enumerate(plan.segments):
-        _check_cancel(cancel_check)
-        voice = seg.voice or plan.voice
-        cached_path = None if cfg.no_cache else cache.lookup(seg.cache_key, "wav")
-        if cached_path is not None:
-            audio, sr = read_audio(cached_path)
-            gen_info = {"cached": True, "generate_ms": 0.0}
-            last_engine = last_engine or engine_slot.get(slot_key(voice))
-        else:
-            engine = acquire(voice)
-            sampling = {
-                key: value
-                for key, value in plan.sampling.items()
-                if key in supported_sampling
-            }
-            if seg.max_new_tokens is not None and "max_new_tokens" in supported_sampling:
-                sampling["max_new_tokens"] = int(seg.max_new_tokens)
-            audio, sr, gen_info = _invoke_backend(
-                spec,
-                "generate()",
-                engine.generate,
-                text=seg.text,
-                language=seg.language,
-                mode=voice.mode,
-                speaker=voice.speaker,
-                instruct=seg.instruct if voice.mode in ("builtin", "design") else None,
-                prompt_items=prompt_for(engine, voice),
-                sampling=sampling,
-                seed=int(seg.seed if seg.seed is not None else cfg.seed),
-            )
-            gen_info["cached"] = False
-            # Record the exact keys the backend received (filtered sampling).
-            gen_info["sampling_forwarded"] = dict(sampling)
-            if gen_info.get("finish_reason") == "length":
-                backend_warnings.append(
-                    f"segment {seg.id} ended with finish_reason=length; the "
-                    "audio may be truncated - raise --max-new-tokens if needed"
+    try:
+        for seg_index, seg in enumerate(plan.segments):
+            _check_cancel(cancel_check)
+            voice = seg.voice or plan.voice
+            cached_path = None if cfg.no_cache else cache.lookup(seg.cache_key, "wav")
+            streamed_chunks = 0
+            if cached_path is not None:
+                audio, sr = read_audio(cached_path)
+                gen_info = {"cached": True, "generate_ms": 0.0}
+                last_engine = last_engine or engine_slot.get(slot_key(voice))
+            else:
+                engine = acquire(voice)
+                sampling = {
+                    key: value
+                    for key, value in plan.sampling.items()
+                    if key in supported_sampling
+                }
+                if seg.max_new_tokens is not None and "max_new_tokens" in supported_sampling:
+                    sampling["max_new_tokens"] = int(seg.max_new_tokens)
+                gen_kwargs = {
+                    "text": seg.text,
+                    "language": seg.language,
+                    "mode": voice.mode,
+                    "speaker": voice.speaker,
+                    "instruct": (
+                        seg.instruct if voice.mode in ("builtin", "design") else None
+                    ),
+                    "prompt_items": prompt_for(engine, voice),
+                    "sampling": sampling,
+                    "seed": int(seg.seed if seg.seed is not None else cfg.seed),
+                }
+                stream_method = (
+                    getattr(engine, "generate_stream", None)
+                    if sink is not None and getattr(engine, "supports_streaming", False)
+                    else None
                 )
-            if not cfg.no_cache:
-                _cache_segment(cache, seg.cache_key, audio, sr)
-        if first_sr is None:
-            first_sr = sr
-        elif sr != first_sr:
-            raise ModelError(f"segment sample rate changed: {first_sr} -> {sr}")
-        if sink is not None:
-            if seg_index == 0:
-                # sample_rate is only known once the first segment is generated.
-                sink.begin(int(sr), int(plan.leading_pause_ms or 0))
-            sink.segment(audio)
-            if seg_index < len(plan.segments) - 1:
-                sink.pause(int(seg.pause_after_ms or 0))
-        segment_audio.append(audio)
-        segment_meta.append(
-            {
-                "id": seg.id,
-                "source_segment_id": seg.source_segment_id,
-                "cache_key": seg.cache_key,
-                "text_sha256": sha256_text(seg.text),
-                "display_sha256": sha256_text(seg.display_text or seg.text),
-                "voice": (voice.to_dict() if seg.voice is not None else voice.ref),
-                "language": seg.language,
-                "instruct": seg.instruct,
-                "seed": seg.seed,
-                "max_new_tokens": seg.max_new_tokens,
-                "pause_after_ms": seg.pause_after_ms,
-                "duration_ms": int(round(duration_s(audio, sr) * 1000)),
-                "cached": bool(gen_info.get("cached")),
-                "generate_ms": gen_info.get("generate_ms"),
-                "sampling_forwarded": gen_info.get("sampling_forwarded"),
-            }
-        )
+                if stream_method is not None:
 
+                    def on_stream_chunk(chunk, chunk_sr):
+                        nonlocal sink_begun, streamed_chunks
+                        # Streaming makes cancellation between segments too coarse;
+                        # check at every chunk instead.
+                        _check_cancel(cancel_check)
+                        if first_sr is not None and int(chunk_sr) != first_sr:
+                            raise ModelError(
+                                f"segment sample rate changed: {first_sr} -> {chunk_sr}"
+                            )
+                        if not sink_begun:
+                            # The header sample rate is known before the first
+                            # audio chunk; the sink can start immediately.
+                            sink.begin(int(chunk_sr), int(plan.leading_pause_ms or 0))
+                            sink_begun = True
+                        sink.segment(chunk)
+                        streamed_chunks += 1
+
+                    audio, sr, gen_info = _invoke_backend(
+                        spec,
+                        "generate_stream()",
+                        stream_method,
+                        on_chunk=on_stream_chunk,
+                        **gen_kwargs,
+                    )
+                else:
+                    audio, sr, gen_info = _invoke_backend(
+                        spec,
+                        "generate()",
+                        engine.generate,
+                        **gen_kwargs,
+                    )
+                gen_info["cached"] = False
+                # Record the exact keys the backend received (filtered sampling).
+                gen_info["sampling_forwarded"] = dict(sampling)
+                if gen_info.get("finish_reason") == "length":
+                    backend_warnings.append(
+                        f"segment {seg.id} ended with finish_reason=length; the "
+                        "audio may be truncated - raise --max-new-tokens if needed"
+                    )
+                if not cfg.no_cache:
+                    _cache_segment(cache, seg.cache_key, audio, sr)
+            if first_sr is None:
+                first_sr = sr
+            elif sr != first_sr:
+                raise ModelError(f"segment sample rate changed: {first_sr} -> {sr}")
+            if sink is not None:
+                if streamed_chunks == 0:
+                    if not sink_begun:
+                        # Cached audio and non-streaming backends only expose the
+                        # sample rate after generation finishes.
+                        sink.begin(int(sr), int(plan.leading_pause_ms or 0))
+                        sink_begun = True
+                    sink.segment(audio)
+                if seg_index < len(plan.segments) - 1:
+                    sink.pause(int(seg.pause_after_ms or 0))
+            segment_audio.append(audio)
+            segment_meta.append(
+                {
+                    "id": seg.id,
+                    "source_segment_id": seg.source_segment_id,
+                    "cache_key": seg.cache_key,
+                    "text_sha256": sha256_text(seg.text),
+                    "display_sha256": sha256_text(seg.display_text or seg.text),
+                    "voice": (voice.to_dict() if seg.voice is not None else voice.ref),
+                    "language": seg.language,
+                    "instruct": seg.instruct,
+                    "seed": seg.seed,
+                    "max_new_tokens": seg.max_new_tokens,
+                    "pause_after_ms": seg.pause_after_ms,
+                    "duration_ms": int(round(duration_s(audio, sr) * 1000)),
+                    "cached": bool(gen_info.get("cached")),
+                    "generate_ms": gen_info.get("generate_ms"),
+                    "sampling_forwarded": gen_info.get("sampling_forwarded"),
+                }
+            )
+
+    except BaseException:
+        if sink is not None:
+            # A failing abort must not hide the error that got us here.
+            try:
+                sink.abort()
+            except Exception:
+                pass
+        raise
     if first_sr is None:
         raise ModelError("no audio generated")
     sample_rate = first_sr

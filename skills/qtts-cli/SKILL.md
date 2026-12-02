@@ -56,8 +56,9 @@ qtts say "你好，世界。" --voice builtin:Vivian --out hello.wav --subtitle 
 - 文本流水线：规范化 → 分段/预算 → 逐段语言 → 合成 → 字幕对齐与 QC。
 - 产物三件套：`<out>.<wav|flac|mp3|opus|aac|pcm>`、`<stem>.recipe.json`、可选
   `.srt/.vtt/.ass/.json`。`mp3/opus/aac`（以及流式 `flac`）需要 ffmpeg，缺失退出 3。
-- `serve` 的 OpenAI 端点支持六种 `response_format` 与 `stream_format: audio|sse`
-  （按句分段流式）；缺省仍是全量响应。
+- `serve` 的 OpenAI 端点支持六种 `response_format` 与 `stream_format: audio|sse`；
+  默认按句分段流式，`--backend sglang` 时改用上游 PCM 真流式（首块不等整句）；
+  缺省仍是全量响应。
 - `--instruct` 只支持 1.7B CustomVoice / VoiceDesign；Base、0.6B 收到退出 4。
 - 远程后端：`openai` 连任意 OpenAI-compatible TTS，`sglang` 连 `sglang-omni`
   的 Qwen3-TTS。两者 base URL 都写到 `/v1`；服务端 checkpoint 决定可用模式，

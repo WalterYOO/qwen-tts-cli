@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import io
 import json
 import logging
@@ -26,7 +27,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 
@@ -54,6 +55,18 @@ MAX_RESPONSE_BYTES = 512 * 1024 * 1024
 # misbehaving gateway cannot force an unbounded read.
 MAX_ERROR_BODY_BYTES = 64 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
+# Streaming reads stay small so ``read1`` hands each server chunk onward
+# quickly instead of accumulating a large block.
+_STREAM_READ_BYTES = 8 * 1024
+# sglang-omni's DEFAULT_SAMPLE_RATE; only used if X-Sample-Rate is absent.
+_STREAM_FALLBACK_SAMPLE_RATE = 24000
+_STREAM_OUTCOME_TIMEOUT_S = 1.0
+# A 400/422 only triggers the buffered retry when the server's message points
+# at the streaming extension; other input errors are reported as-is.
+_STREAM_REJECTION_HINTS = ("stream", "pcm", "response_format", "stream_format")
+# Servers spell the same header values differently; accept the common forms.
+_MONO_HEADER_VALUES = frozenset({"1", "mono"})
+_S16_HEADER_VALUES = frozenset({"16", "s16", "16-bit", "s16le", "int16"})
 
 SGLANG_LANGUAGES: tuple[str, ...] = (
     "Chinese",
@@ -285,7 +298,7 @@ def capabilities_for(model: ModelInfo) -> BackendCapabilities:
         remote=True,
         notes=(
             "one checkpoint per server",
-            "non-streaming WAV",
+            "streaming PCM over /v1/audio/speech (serve); buffer WAV otherwise",
             "requires sglang-omni 0.2.0",
             "reference audio <= 10 MiB",
         ),
@@ -473,6 +486,114 @@ def _read_capped(response: Any) -> bytes:
     return b"".join(chunks)
 
 
+def _read_stream_chunk(response: Any) -> bytes:
+    """Return the bytes currently available, without filling a fixed size."""
+    read1 = getattr(response, "read1", None)
+    if read1 is not None:
+        return read1(_STREAM_READ_BYTES)
+    return response.read(_STREAM_READ_BYTES)
+
+
+def _pcm16_to_float(payload: bytes) -> np.ndarray:
+    samples = np.frombuffer(payload, dtype="<i2").astype(np.float32)
+    return np.ascontiguousarray(samples / 32768.0, dtype=np.float32)
+
+
+def _transport_error(
+    exc: BaseException, base_url: str, *, received: int = 0
+) -> ModelError:
+    reason = getattr(exc, "reason", exc)
+    suffix = (
+        f" after {received} audio bytes; the stream was interrupted"
+        if received
+        else f"; check the server is reachable at {_server_root(base_url)}/health"
+    )
+    return ModelError(
+        f"sglang stream failed: {reason}{suffix}",
+        details={"backend": NAME, "bytes_received": received},
+    )
+
+
+def _looks_like_wav(content_type: str, first: bytes) -> bool:
+    """Detect the buffered-WAV fallback even behind a generic media type."""
+    if "wav" in content_type:
+        return True
+    if "pcm" in content_type:
+        return False
+    return first[:4] == b"RIFF"
+
+
+def _validate_pcm_headers(headers: Any) -> int:
+    """Return the stream sample rate and refuse non-mono/s16 payloads."""
+    channels = (headers.get("X-Channels") or "").strip().lower()
+    if channels and channels not in _MONO_HEADER_VALUES:
+        raise ModelError(
+            f"sglang stream is not mono (X-Channels={channels})",
+            details={"backend": NAME, "channels": channels},
+        )
+    depth = (headers.get("X-Bit-Depth") or "").strip().lower()
+    if depth and depth not in _S16_HEADER_VALUES:
+        raise ModelError(
+            f"sglang stream is not 16-bit (X-Bit-Depth={depth})",
+            details={"backend": NAME, "bit_depth": depth},
+        )
+    raw = (headers.get("X-Sample-Rate") or "").strip() or None
+    sample_rate = _parse_header_sample_rate(raw)
+    if raw is not None and sample_rate is None:
+        raise ModelError(
+            f"sglang returned invalid X-Sample-Rate: {_short_text(raw)}",
+            details={"backend": NAME, "sample_rate": _short_text(raw)},
+        )
+    if sample_rate is None:
+        logger.warning(
+            "sglang stream has no X-Sample-Rate; assuming %d Hz",
+            _STREAM_FALLBACK_SAMPLE_RATE,
+        )
+        return _STREAM_FALLBACK_SAMPLE_RATE
+    return sample_rate
+
+
+def _stream_rejection_hint(error: QttsError) -> bool:
+    """Whether a 400/422 looks like an unsupported streaming extension."""
+    message = (getattr(error, "message", "") or "").lower()
+    if any(hint in message for hint in _STREAM_REJECTION_HINTS):
+        return True
+    param = (getattr(error, "details", None) or {}).get("param")
+    return isinstance(param, str) and any(
+        hint in param.lower() for hint in _STREAM_REJECTION_HINTS
+    )
+
+
+def _stream_finish_reason(
+    base_url: str,
+    request_id: Optional[str],
+    api_key: Optional[str],
+    timeout: float,
+) -> Optional[str]:
+    """Best-effort ``finish_reason`` for a finished raw-audio stream.
+
+    A raw audio response cannot carry trailing metadata, so sglang-omni keeps
+    it for ``GET /v1/audio/speech/{request_id}``.  Older servers may not have
+    the endpoint; that is not an error.
+    """
+    if not request_id:
+        return None
+    url = f"{base_url}/audio/speech/{urllib.parse.quote(request_id, safe='')}"
+    headers = {"Accept": "application/json", "User-Agent": f"qtts/{__version__}"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with _urlopen(request, min(timeout, _STREAM_OUTCOME_TIMEOUT_S)) as response:
+            payload = _read_capped(response)
+        data = json.loads(payload.decode("utf-8", "replace"))
+    except Exception as exc:  # diagnostic only; never fail a good stream
+        logger.debug("sglang stream outcome lookup failed: %s", exc)
+        return None
+    value = data.get("finish_reason") if isinstance(data, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
 def _http_error(exc: urllib.error.HTTPError, base_url: str) -> QttsError:
     status = int(exc.code)
     try:
@@ -569,6 +690,9 @@ def configured() -> bool:
 
 class SglangBackend:
     name = NAME
+    # ``say`` only calls generate_stream() when this explicit flag is set, so
+    # an unrelated plugin method with the same name is never invoked.
+    supports_streaming = True
 
     def __init__(
         self,
@@ -637,6 +761,8 @@ class SglangBackend:
         prompt_items: Any,
         sampling: Optional[dict[str, Any]],
         seed: int,
+        stream: bool = False,
+        response_format: str = "wav",
     ) -> dict[str, Any]:
         task_type = TASK_TYPE.get(mode)
         if task_type is None:
@@ -649,8 +775,8 @@ class SglangBackend:
             "input": text,
             "task_type": task_type,
             "language": language,
-            "response_format": "wav",
-            "stream": False,
+            "response_format": response_format,
+            "stream": bool(stream),
             "seed": int(seed),
         }
         values = sampling or {}
@@ -772,6 +898,186 @@ class SglangBackend:
             "request_id": request_id,
             "finish_reason": finish_reason,
             "header_sample_rate": header_sr,
+        }
+        return audio, sr, info
+
+    def generate_stream(
+        self,
+        *,
+        on_chunk: Callable[[np.ndarray, int], None],
+        text: str,
+        language: str,
+        mode: str,
+        speaker: Optional[str] = None,
+        instruct: Optional[str] = None,
+        prompt_items: Any = None,
+        sampling: Optional[dict[str, Any]] = None,
+        seed: int = 1234,
+    ) -> tuple[np.ndarray, int, dict[str, Any]]:
+        """Stream raw PCM from sglang-omni, forwarding chunks as they arrive.
+
+        Returns the same ``(audio, sample_rate, info)`` tuple as
+        :meth:`generate`, so callers can keep caching and subtitle alignment.
+        ``on_chunk`` is called on the calling thread for every decoded chunk,
+        before the complete audio is known.
+        """
+        self.load()
+        body = self._body(
+            text=text,
+            language=language,
+            mode=mode,
+            speaker=speaker,
+            instruct=instruct,
+            prompt_items=prompt_items,
+            sampling=sampling,
+            seed=seed,
+            stream=True,
+            response_format="pcm",
+        )
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "audio/pcm",
+            "User-Agent": f"qtts/{__version__}",
+        }
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        request = urllib.request.Request(
+            f"{self.base_url}/audio/speech",
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        started = time.perf_counter()
+        chunks: list[np.ndarray] = []
+        carry = b""
+        received = 0
+        request_id: Optional[str] = None
+        finish_reason: Optional[str] = None
+        header_sr: Optional[int] = None
+        try:
+            with _urlopen(request, self.timeout) as response:
+                request_id = response.headers.get(
+                    "X-Request-Id"
+                ) or response.headers.get("X-SGLang-Omni-Speech-Id")
+                header_sr = _parse_header_sample_rate(
+                    response.headers.get("X-Sample-Rate")
+                )
+                content_type = (response.headers.get("Content-Type") or "").lower()
+                first = _read_stream_chunk(response)
+                if _looks_like_wav(content_type, first):
+                    # A server without streaming support ignored ``stream`` and
+                    # returned a complete WAV; deliver it as one chunk.
+                    payload = first + _read_capped(response)
+                    audio, sr = _decode_wav(payload)
+                    finish_reason = response.headers.get("X-Finish-Reason")
+                    on_chunk(audio, sr)
+                    chunks.append(audio)
+                    info = {
+                        "generate_ms": round(
+                            (time.perf_counter() - started) * 1000.0, 1
+                        ),
+                        "sample_rate": sr,
+                        "duration_s": round(len(audio) / float(sr), 3),
+                        "mode": mode,
+                        "language": language,
+                        "backend": NAME,
+                        "request_id": request_id,
+                        "finish_reason": finish_reason,
+                        "header_sample_rate": header_sr,
+                        "streamed": False,
+                        "stream_format": "wav",
+                    }
+                    return audio, sr, info
+                sr = _validate_pcm_headers(response.headers)
+                pending = first
+                while True:
+                    raw = pending if pending else _read_stream_chunk(response)
+                    pending = b""
+                    if not raw:
+                        break
+                    received += len(raw)
+                    if received > MAX_RESPONSE_BYTES:
+                        raise ModelError(
+                            f"sglang response exceeds {MAX_RESPONSE_BYTES} bytes",
+                            details={
+                                "backend": NAME,
+                                "limit": MAX_RESPONSE_BYTES,
+                                "bytes_received": received,
+                            },
+                        )
+                    data = carry + raw
+                    usable = len(data) - (len(data) % 2)
+                    carry = data[usable:]
+                    if not usable:
+                        continue
+                    chunk = _pcm16_to_float(data[:usable])
+                    chunks.append(chunk)
+                    on_chunk(chunk, sr)
+        except urllib.error.HTTPError as exc:
+            mapped = _http_error(exc, self.base_url)
+            if (
+                int(exc.code) in (400, 422)
+                and received == 0
+                and _stream_rejection_hint(mapped)
+            ):
+                # Older sglang-omni builds may reject ``stream``/``pcm``;
+                # fall back to the buffered WAV path rather than failing a
+                # request that would otherwise work.
+                logger.debug(
+                    "sglang rejected the streaming request (%s); retrying buffered",
+                    exc.code,
+                )
+                audio, sr, info = self.generate(
+                    text=text,
+                    language=language,
+                    mode=mode,
+                    speaker=speaker,
+                    instruct=instruct,
+                    prompt_items=prompt_items,
+                    sampling=sampling,
+                    seed=seed,
+                )
+                info = dict(info, streamed=False, stream_fallback=True)
+                on_chunk(audio, sr)
+                return audio, sr, info
+            raise mapped from exc
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+            http.client.HTTPException,
+        ) as exc:
+            raise _transport_error(exc, self.base_url, received=received) from exc
+        if carry:
+            logger.debug("sglang stream ended mid-sample; dropping %d byte", len(carry))
+        if not chunks:
+            raise ModelError(
+                "sglang returned no audio",
+                details={"backend": NAME, "sample_rate": sr},
+            )
+        audio = np.concatenate(chunks).astype(np.float32, copy=False)
+        if not np.all(np.isfinite(audio)):
+            raise ModelError(
+                "sglang returned non-finite audio", details={"backend": NAME}
+            )
+        # Measure generation before the diagnostic outcome lookup so a slow
+        # or blackholed endpoint does not inflate generate_ms.
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        finish_reason = _stream_finish_reason(
+            self.base_url, request_id, self.api_key, self.timeout
+        )
+        info = {
+            "generate_ms": round(elapsed_ms, 1),
+            "sample_rate": sr,
+            "duration_s": round(len(audio) / float(sr), 3),
+            "mode": mode,
+            "language": language,
+            "backend": NAME,
+            "request_id": request_id,
+            "finish_reason": finish_reason,
+            "header_sample_rate": header_sr,
+            "streamed": True,
+            "stream_format": "pcm",
         }
         return audio, sr, info
 

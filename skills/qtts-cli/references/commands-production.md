@@ -180,7 +180,8 @@ qtts serve [--backend transformers|dashscope|vllm-omni|openai|sglang|PLUGIN]
   音色。`response_format` 支持 `wav/flac/mp3/opus/aac/pcm`（`pcm` 为 24 kHz
   s16le mono）；`speed` 只接受 1。`stream_format`：缺省 = 全量响应，
   `audio` = chunked 原始音频，`sse` = `speech.audio.delta/done/error` + `[DONE]`。
-  流式按句分段，首块在首句合成后到达；`mp3/opus/aac` 与流式 `flac` 需要 ffmpeg，
+  默认按句分段，首块在首句合成后到达；`--backend sglang` 时为上游 PCM 真流式，
+  首块在服务端产出第一个音频块时到达。`mp3/opus/aac` 与流式 `flac` 需要 ffmpeg，
   缺失时该请求在发头前返回 503 `model_error`。
 - 作业状态 `queued/running/cancel_requested/done/failed/cancelled`；队列满 429；
   连接超限 503。

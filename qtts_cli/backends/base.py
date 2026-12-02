@@ -43,7 +43,14 @@ class BackendCapabilities:
 
 @runtime_checkable
 class TtsBackend(Protocol):
-    """Structural protocol shared by local, remote and plugin backends."""
+    """Structural protocol shared by local, remote and plugin backends.
+
+    Streaming is an explicit opt-in extension, not part of the frozen
+    protocol: a backend that sets ``supports_streaming = True`` and implements
+    ``generate_stream(*, on_chunk, **generate_kwargs)`` is used by ``say``'s
+    sink path.  Backends without the flag always take the buffered
+    ``generate()`` path, even if a method named ``generate_stream`` exists.
+    """
 
     name: str
     model_info: ModelInfo
