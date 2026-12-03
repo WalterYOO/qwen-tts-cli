@@ -64,11 +64,46 @@ class DemoHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"\r\n")
         self.wfile.flush()
 
+    def _proxy_models(self) -> None:
+        """Relay ``/v1/models`` so the page knows which checkpoint is live."""
+        target = urllib.parse.urlparse(self.server.upstream)
+        conn = http.client.HTTPConnection(
+            target.hostname, target.port or 80, timeout=5
+        )
+        path = target.path.rstrip("/") + "/v1/models"
+        headers = {"Host": target.netloc, "Accept": "application/json"}
+        token = self.server.upstream_token
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+            body = resp.read(MAX_ERROR_BYTES)
+        except OSError as exc:
+            conn.close()
+            self._send_json(502, {"ok": False, "error": f"upstream unavailable: {exc}"})
+            return
+        conn.close()
+        try:
+            models = json.loads(body)
+        except ValueError:
+            self._send_json(
+                502, {"ok": False, "error": body.decode("utf-8", "replace")}
+            )
+            return
+        self._send_json(
+            200 if resp.status == 200 else 502,
+            {"ok": resp.status == 200, "models": models},
+        )
+
     # -- routes ---------------------------------------------------------- #
     def do_GET(self) -> None:  # noqa: N802 - stdlib naming
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/health":
             self._send_json(200, {"ok": True, "upstream": self.server.upstream})
+            return
+        if parsed.path == "/api/info":
+            self._proxy_models()
             return
         entry = STATIC.get(parsed.path)
         if entry is None:

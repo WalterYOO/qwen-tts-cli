@@ -624,7 +624,55 @@ function startLoop() {
   S.raf = requestAnimationFrame(tick);
 }
 
+/* -- backend checkpoint --------------------------------------------------- */
+
+const MODE_LABEL = {
+  clone: "Base · 克隆",
+  design: "VoiceDesign · 设计",
+  builtin: "CustomVoice · 内置",
+};
+
+async function loadBackendInfo() {
+  try {
+    const res = await fetch("/api/info");
+    if (!res.ok) throw new Error(String(res.status));
+    const payload = await res.json();
+    const model = payload && payload.models && payload.models.data
+      ? payload.models.data[0].id
+      : "";
+    const mode = /VoiceDesign$/i.test(model)
+      ? "design"
+      : /-Base$/i.test(model)
+      ? "clone"
+      : /CustomVoice$/i.test(model)
+      ? "builtin"
+      : null;
+    if (!mode) {
+      $("voiceHint").textContent = `后端模型：${model || "未知"}`;
+      return;
+    }
+    const select = $("voice");
+    for (const opt of select.querySelectorAll("option")) {
+      opt.disabled = opt.dataset.mode !== mode;
+      opt.title = opt.disabled
+        ? `需要 ${MODE_LABEL[opt.dataset.mode]} checkpoint`
+        : "";
+    }
+    const current = select.selectedOptions[0];
+    if (current && current.disabled) {
+      const first = [...select.options].find((opt) => !opt.disabled);
+      if (first) select.value = first.value;
+    }
+    $("voiceHint").textContent =
+      `当前后端：${model}（${MODE_LABEL[mode]}）；其它模式的音色已置灰。`;
+  } catch (_) {
+    $("voiceHint").textContent = "读取后端信息失败，音色未做可用性过滤。";
+  }
+}
+
 /* -- init ----------------------------------------------------------------- */
+
+loadBackendInfo();
 
 for (const btn of document.querySelectorAll("#mode button")) {
   btn.addEventListener("click", () => {

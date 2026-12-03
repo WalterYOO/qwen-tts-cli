@@ -25,13 +25,13 @@ demo/streaming/
 `sglang-omni` 与 `qtts serve` 各占一个 tmux：
 
 ```bash
-# 1) sglang-omni（约 13G 显存，CustomVoice checkpoint）
+# 1) sglang-omni（约 14G 显存，Base checkpoint 支持 clone）
 tmux new-session -d -s sglang-tts \
   'sgl-omni serve \
-     --model-path /path/to/Qwen3-TTS-12Hz-1.7B-CustomVoice \
-     --model-name Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice \
+     --model-path /path/to/Qwen3-TTS-12Hz-1.7B-Base \
+     --model-name Qwen/Qwen3-TTS-12Hz-1.7B-Base \
      --host 127.0.0.1 --port 8100 \
-     --tts_engine.engine.mem_fraction_static 0.35 \
+     --tts_engine.engine.mem_fraction_static 0.45 \
      --vocoder.gpu_memory_fraction 0.10 \
      --tts_engine.engine.max_running_requests 8 \
      --tts_engine.engine.cuda_graph_max_bs 8 2>&1 | tee ~/sglang.log'
@@ -42,9 +42,13 @@ cd /path/to/qwen-tts-cli                       # 0.4.5+
 PYTHONPATH=$PWD SGLANG_BASE_URL=http://127.0.0.1:8100/v1 \
   <venv>/bin/python -m qtts_cli --no-cache serve \
   --backend sglang \
-  --backend-model Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice \
+  --backend-model Qwen/Qwen3-TTS-12Hz-1.7B-Base \
   --host 127.0.0.1 --port 8101 --max-concurrency 4
 ```
+
+> demo 默认音色是 `voice:narrator`（clone profile，要求 Base checkpoint）。页面会读取
+> `/v1/models`，按当前 checkpoint 自动置灰不兼容的音色：Base→克隆、VoiceDesign→设计、
+> CustomVoice→内置。
 
 > `--no-cache` 很重要：命中缓存的分段会整段一次性下发，曲线仍能走，但看不出
 > 细粒度流式。演示环境建议关闭缓存。

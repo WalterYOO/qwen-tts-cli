@@ -117,6 +117,8 @@ textarea, select {
 textarea:focus, select:focus { border-color: rgba(53, 208, 255, 0.5); }
 
 select { min-width: 150px; padding: 10px 12px; }
+select option:disabled { color: var(--faint); }
+select optgroup { color: var(--muted); font-style: normal; }
 
 .segmented {
   display: inline-flex;

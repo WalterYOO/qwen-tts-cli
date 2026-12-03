@@ -28,12 +28,29 @@
       <label class="field">
         <span>音色</span>
         <select id="voice">
-          <option value="builtin:Vivian">Vivian</option>
-          <option value="builtin:Serena">Serena</option>
-          <option value="builtin:Ryan">Ryan</option>
-          <option value="builtin:Uncle_Fu">Uncle Fu</option>
-          <option value="builtin:Ono_Anna">Ono Anna</option>
-          <option value="builtin:Dylan">Dylan</option>
+          <optgroup label="克隆（Base）">
+            <option value="voice:narrator" data-mode="clone" selected>narrator</option>
+            <option value="voice:yang-bubble" data-mode="clone">yang-bubble</option>
+            <option value="voice:std-boy" data-mode="clone">std-boy</option>
+            <option value="voice:std-girl" data-mode="clone">std-girl</option>
+            <option value="voice:std-young-man" data-mode="clone">std-young-man</option>
+            <option value="voice:std-young-woman" data-mode="clone">std-young-woman</option>
+            <option value="voice:std-old-man" data-mode="clone">std-old-man</option>
+            <option value="voice:std-male-announcer" data-mode="clone">std-male-announcer</option>
+            <option value="voice:std-female-announcer" data-mode="clone">std-female-announcer</option>
+            <option value="voice:std-playful-woman" data-mode="clone">std-playful-woman</option>
+          </optgroup>
+          <optgroup label="内置（CustomVoice）">
+            <option value="builtin:Vivian" data-mode="builtin">Vivian</option>
+            <option value="builtin:Serena" data-mode="builtin">Serena</option>
+            <option value="builtin:Ryan" data-mode="builtin">Ryan</option>
+            <option value="builtin:Uncle_Fu" data-mode="builtin">Uncle Fu</option>
+            <option value="builtin:Ono_Anna" data-mode="builtin">Ono Anna</option>
+            <option value="builtin:Dylan" data-mode="builtin">Dylan</option>
+            <option value="builtin:Aiden" data-mode="builtin">Aiden</option>
+            <option value="builtin:Sohee" data-mode="builtin">Sohee</option>
+            <option value="builtin:Eric" data-mode="builtin">Eric</option>
+          </optgroup>
         </select>
       </label>
       <div class="field">
@@ -48,6 +65,7 @@
       <button id="run" class="primary">开始合成</button>
     </div>
     <div class="hint" id="modeHint">流式：response_format=pcm，stream_format=sse，收到一块播一块。</div>
+    <div class="hint" id="voiceHint">正在读取后端 checkpoint…</div>
   </section>
 
   <section class="metrics">
